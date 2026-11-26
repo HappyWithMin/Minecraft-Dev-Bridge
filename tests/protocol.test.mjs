@@ -7,7 +7,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { packet, PacketDecoder, rcon } from '../scripts/rcon.mjs';
-import { definitions, validate, checkAssertion, execute } from '../scripts/tools.mjs';
+import { definitions, validate, checkAssertion, execute, PLAYER_TOOLS } from '../scripts/tools.mjs';
+import { playerConfig, listPlayers } from '../scripts/client.mjs';
 
 test('RCON decoder tolerates arbitrary TCP fragmentation and combined responses',()=>{
   const bytes=Buffer.concat([packet(2,0,'多字节中文'),packet(2,0,'second'),packet(3,0,'')]);
@@ -54,8 +55,8 @@ test('smooth turns are bounded and usable inside scenarios',async()=>{
   // Passes preflight, then fails only because this configuration has no client to reach.
   const temp=fs.mkdtempSync(path.join(os.tmpdir(),'mcbridge-turn-test-'));
   try {
-    const report=await execute('mc_run_scenario',{name:'turn-preflight',steps:[{tool:'mc_turn',args:{yaw:90,pitch:0,durationMs:500}}]},{runtimeDir:temp});
-    assert.equal(report.passed,false);assert.match(report.error,/ENOENT/);
+    const report=await execute('mc_run_scenario',{name:'turn-preflight',steps:[{tool:'mc_turn',args:{yaw:90,pitch:0,durationMs:500}}]},{runtimeDir:temp,username:'Probe'});
+    assert.equal(report.passed,false);assert.match(report.error,/Probe has not been launched/);
     await assert.rejects(execute('mc_run_scenario',{name:'invalid',steps:[{tool:'mc_turn',args:{yaw:90,pitch:0}}]},{runtimeDir:temp}),/durationMs: required/);
   }finally {
     assert.equal(path.dirname(temp),os.tmpdir());assert.ok(path.basename(temp).startsWith('mcbridge-turn-test-'));
@@ -69,8 +70,8 @@ test('chat messages are length-bounded and usable inside scenarios',async()=>{
   for(const v of [{},{message:''},{message:'x'.repeat(257)},{message:42},{message:'hi',extra:1}])assert.throws(()=>validate(v,s));
   const temp=fs.mkdtempSync(path.join(os.tmpdir(),'mcbridge-chat-test-'));
   try {
-    const report=await execute('mc_run_scenario',{name:'chat-preflight',steps:[{tool:'mc_chat',args:{message:'hello'}}]},{runtimeDir:temp});
-    assert.equal(report.passed,false);assert.match(report.error,/ENOENT/);
+    const report=await execute('mc_run_scenario',{name:'chat-preflight',steps:[{tool:'mc_chat',args:{message:'hello'}}]},{runtimeDir:temp,username:'Probe'});
+    assert.equal(report.passed,false);assert.match(report.error,/Probe has not been launched/);
     await assert.rejects(execute('mc_run_scenario',{name:'invalid',steps:[{tool:'mc_chat',args:{message:''}}]},{runtimeDir:temp}),/invalid string length/);
   }finally {
     assert.equal(path.dirname(temp),os.tmpdir());assert.ok(path.basename(temp).startsWith('mcbridge-chat-test-'));
@@ -121,6 +122,40 @@ test('assertions support contains and matches, and waits are checked before the 
   await assert.rejects(execute('mc_run_scenario',{name:'budget',steps:[long,long]},{}),/45000/);
   await assert.rejects(execute('mc_run_scenario',{name:'bad-key',steps:[{tool:'mc_key',args:{key:'e',holdMs:9000}}]},{}),/holdMs/);
   await assert.rejects(execute('mc_connection',{action:'connect'},{serverHost:'example.com',serverPort:25565}),/local development server/);
+});
+
+test('players resolve to separate clients and scenarios check them before running',async()=>{
+  const temp=fs.mkdtempSync(path.join(os.tmpdir(),'mcbridge-players-test-'));
+  const c={runtimeDir:temp,username:'Probe',clientPort:25580};
+  try {
+    assert.equal(playerConfig(c),c);assert.equal(playerConfig(c,'Probe'),c);
+    const b=playerConfig(c,'Second');
+    assert.equal(b.username,'Second');assert.equal(b.runtimeDir,path.join(temp,'players','Second'));assert.equal(b.clientPort,undefined);
+    // A player's settings resolve from the default ones, not from another player's.
+    assert.equal(playerConfig(b,'Third').runtimeDir,path.join(temp,'players','Third'));assert.equal(playerConfig(b).username,'Probe');
+    for(const bad of ['probe','two words','x'.repeat(17),'../up',''])assert.throws(()=>playerConfig(c,bad),bad);
+    fs.mkdirSync(path.join(b.runtimeDir,'client'),{recursive:true});
+    fs.writeFileSync(path.join(b.runtimeDir,'client','launch-state.json'),JSON.stringify({pid:-1,port:41234}));
+    assert.equal(playerConfig(c,'Second').clientPort,41234);
+    const listed=await listPlayers(c);
+    assert.deepEqual(listed.map(p=>[p.player,p.default,p.running]),[['Probe',true,false],['Second',false,false]]);
+    await assert.rejects(execute('mc_status',{player:'Ghost'},c),/Ghost has not been launched/);
+    await assert.rejects(execute('mc_status',{player:'bad name'},c),/player/);
+    for(const name of PLAYER_TOOLS)assert.ok(definitions.find(d=>d.name===name).inputSchema.properties.player,name);
+    for(const name of ['mc_server_command','mc_stage_plugin','mc_players'])assert.equal(definitions.find(d=>d.name===name).inputSchema.properties.player,undefined,name);
+    // Nothing runs when any step names an invalid player or a player for a server-only tool.
+    await assert.rejects(execute('mc_run_scenario',{name:'p',steps:[{tool:'mc_status'},{tool:'mc_status',player:'no way'}]},c),/player must be/);
+    await assert.rejects(execute('mc_run_scenario',{name:'p',steps:[{tool:'mc_server_command',args:{command:'list'},player:'Second'}]},c),/does not apply/);
+    await assert.rejects(execute('mc_run_scenario',{name:'p',steps:[{tool:'mc_chat',args:{message:'x',player:'A'},player:'B'}]},c),/disagree/);
+    await assert.rejects(execute('mc_shutdown',{all:true,player:'Second'},c),/either player or all/);
+    const stopped=await execute('mc_stop',{},c);assert.deepEqual(stopped,{ok:true,stopped:[],unreachable:[]});
+    const report=await execute('mc_run_scenario',{name:'p',player:'Second',steps:[{tool:'mc_chat',args:{message:'x'}}]},c);
+    assert.equal(report.passed,false);assert.equal(report.steps.length,0);assert.match(report.error,/fetch failed|ECONNREFUSED|ENOENT/);
+    assert.match(report.stopError,/^Second: /);
+  }finally {
+    assert.equal(path.dirname(temp),os.tmpdir());assert.ok(path.basename(temp).startsWith('mcbridge-players-test-'));
+    fs.rmSync(temp,{recursive:true,force:true});
+  }
 });
 
 test('assertions reject missing fields and distinguish numeric and boolean values',()=>{

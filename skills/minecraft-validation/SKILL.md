@@ -3,7 +3,9 @@ name: minecraft-validation
 description: Validate local Minecraft Java 26.3 server plugins using an independent hidden test client, RCON, game actions, menus, logs, high-resolution screenshots and continuous frame capture. Use for Minecraft plugin verification without taking over the user's desktop. Does not control the user's active game or support other client versions.
 ---
 
-Use this plugin's `mc_*` MCP tools for Minecraft verification. The default configuration is at `~/.minecraft-dev-bridge/config.json`; `MCBRIDGE_CONFIG` selects another file. Each configuration needs a distinct runtimeDir, clientPort and username when running multiple test clients.
+Use this plugin's `mc_*` MCP tools for Minecraft verification. The default configuration is at `~/.minecraft-dev-bridge/config.json`; `MCBRIDGE_CONFIG` selects another file.
+
+For tests that need more than one player (trades, parties, PvP, visibility, per-player messages), start another test client with `mc_launch` and a `player` name, wait for `mc_status` with that `player` to report `connected`, then pass the same `player` to any client tool; without `player` a tool acts as the configured default player. `mc_players` lists them. In `mc_run_scenario` set `player` on the scenario or on individual steps (an assert reads that player's status). `mc_stop` without `player` stops every client; `mc_shutdown` with `all: true` closes them all. Each client needs about 2 GB of memory; at most `maxPlayers` (default 4) run at once, so start only the players a test needs.
 
 If a tool reports `Run setup first`, the machine has not been configured. Ask the user for their `.minecraft` directory, the resolved Fabric 26.3 launcher profile name, the local test server directory (with RCON enabled and `online-mode=false`) and the JDK 25 home, then run the setup command printed in the error. Setup refuses to overwrite an existing configuration.
 
