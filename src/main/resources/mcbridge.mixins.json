@@ -2,6 +2,6 @@
   "required": true,
   "package": "local.mcbridge.mixin",
   "compatibilityLevel": "JAVA_25",
-  "client": ["ClientMixin", "WindowMixin", "MouseMixin", "ActionAccess"],
+  "client": ["ClientMixin", "WindowMixin", "MouseMixin", "KeyMappingAccess", "InputConstantsMixin", "ChatMixin", "HudMixin", "HudAccess", "BossAccess", "TabAccess", "ScreenAccess", "ContainerScreenAccess", "DesktopMixin", "ClipboardMixin", "NarratorMixin"],
   "injectors": { "defaultRequire": 1 }
 }

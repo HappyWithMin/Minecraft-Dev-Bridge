@@ -14,6 +14,8 @@ export async function rpc(c,op,args={}) {
   if(!response.ok||!data.ok)throw Error(data.error||`Bridge HTTP ${response.status}`);
   return data;
 }
+/** Values of the mc_options settings in a fresh test client: the launch seed below plus vanilla defaults. */
+export const optionDefaults={language:'zh_cn',viewDistance:6,chatVisibility:'FULL',chatColors:true,mainHand:'RIGHT',skinParts:{cape:true,jacket:true,leftSleeve:true,rightSleeve:true,leftPantsLeg:true,rightPantsLeg:true,hat:true},allowServerListing:true,particles:'ALL',simulationDistance:5,guiScale:2,fov:70,gamma:0.5,autoJump:false,bobView:true,hideGui:false,debugOverlay:false,advancedItemTooltips:false};
 export async function launch(c) {
   const gameDir=path.join(c.runtimeDir,'client');
   try {const status=await rpc(c,'status');return {alreadyRunning:true,...status};}catch(e) {

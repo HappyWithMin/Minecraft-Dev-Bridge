@@ -7,13 +7,19 @@
 ## 已实现
 
 - 本地 RCON 服务端命令和服务端日志。
-- 独立客户端启动/退出、玩家命令、玩家聊天消息、走跑跳潜行、视角、第一/第三人称、快捷栏、攻击/使用物品、背包与插件菜单操作。
+- 独立客户端启动/退出、不重启进程的断线重连、玩家命令、玩家聊天消息、走跑跳潜行、视角、第一/第三人称、快捷栏、攻击/使用物品、丢物品、交换副手、选取方块、背包与插件菜单操作。
+- 攻击、使用、丢弃等动作走原版自己的按键处理代码，服务端收到的包序列与真实玩家一致（包括生存模式挖掘的开始、中止、完成）。
+- 容器的全部点击方式：左右键、Shift 点击、数字键、副手键、Q / Ctrl+Q、中键、双击收集、拖拽分配、点窗口外；以及附魔选项、切石机配方等菜单按钮。
+- 通用按键、文字和鼠标输入：铁砧改名、告示牌、书、聊天框、服务端对话框的输入框，按坐标点击、悬停、滚轮、拖拽，按住 Tab 显示玩家列表，F1 / F3 等。
+- 运行时调整客户端设置（语言、视距、主手、皮肤部件、聊天可见性、粒子、GUI 缩放、FOV 等），服务端可见的项立即同步。
+- 结构化读回：收到的聊天/系统消息、动作栏、标题及其点击动作，Boss 栏、记分板、玩家列表，物品提示框全文（名称、附魔、lore），玩家状态，准星指向的方块或实体，附近实体；命令 Tab 补全。
+- 条件等待（等到某状态或某条消息出现，带超时），断言支持包含和正则。
 - 平滑转动视角：逐帧把鼠标位移送进原版的灵敏度换算和转向代码，效果等同真实玩家移动鼠标。
 - 默认 1080p、最高 4K 的实际渲染截图，MCP 直接返回图像；完成后自动恢复原分辨率。
 - 后台连续帧采集，保存无损 PNG、逐帧时间/游戏状态、漏采统计，以及可播放和逐帧检查的离线页面。
 - 场景串行执行、状态断言、失败清理和 JSON 验证记录。
 - 服务端插件 JAR 暂存到 `plugins/update`，SHA-256 与旧暂存文件备份。
-- 23 个 MCP 工具、一个 `minecraft-validation` 技能，无 npm 第三方依赖。
+- 34 个 MCP 工具、一个 `minecraft-validation` 技能，无 npm 第三方依赖。
 
 ## 使用
 
@@ -21,7 +27,7 @@
 
 > 用 minecraft-dev-bridge 在后台验证 PlayerModel：进入模型菜单，测试走跑跳、第三人称和持物，截图并报告。
 
-MCP 名称可能带插件前缀。最常用的是 `mc_launch`、`mc_status`、`mc_server_command`、`mc_input`、`mc_chat`、`mc_turn`、`mc_screenshot`、`mc_run_scenario`、`mc_shutdown`。截图也能通过 `view_image`（Codex）或 Read（Claude Code）打开返回的本地路径。Claude Code 中工具全名形如 `mcp__plugin_minecraft-dev-bridge_minecraft_dev_bridge__mc_status`。
+MCP 名称可能带插件前缀。最常用的是 `mc_launch`、`mc_status`、`mc_events`、`mc_wait`、`mc_server_command`、`mc_input`、`mc_interact`、`mc_click_slot`、`mc_chat`、`mc_turn`、`mc_screenshot`、`mc_run_scenario`、`mc_shutdown`。截图也能通过 `view_image`（Codex）或 Read（Claude Code）打开返回的本地路径。Claude Code 中工具全名形如 `mcp__plugin_minecraft-dev-bridge_minecraft_dev_bridge__mc_status`。
 
 在仓库或插件根目录的终端中也可直接运行同一实现的 CLI：
 
@@ -45,14 +51,14 @@ node scripts/cli.mjs mc_shutdown
     {"assert":{"path":"focused","equals":false}},
     {"tool":"mc_camera","args":{"mode":"THIRD_PERSON_FRONT"}},
     {"tool":"mc_input","args":{"keys":["forward"],"durationMs":800}},
-    {"waitMs":1000},
-    {"assert":{"path":"inputRemainingMs","equals":0}},
+    {"tool":"mc_wait","args":{"path":"inputRemainingMs","equals":0,"timeoutMs":3000}},
+    {"assert":{"path":"player.onGround","equals":true}},
     {"tool":"mc_screenshot"}
   ]
 }
 ```
 
-传给 `mc_run_scenario` 或保存为 JSON 后通过 CLI 调用。报告位于 runtime/reports，截图位于 runtime/client/screenshots。场景中 `waitMs` 累计至多 45 秒，长测试分段进行。
+传给 `mc_run_scenario` 或保存为 JSON 后通过 CLI 调用。报告位于 runtime/reports，截图位于 runtime/client/screenshots。场景中的等待（固定的 `waitMs` 加上 `mc_wait` 的超时）累计至多 45 秒，长测试分段进行。断言除 `equals`、`min`、`max` 外还支持 `contains`（包含）和 `matches`（正则）。
 
 ## 发送聊天消息
 
@@ -62,7 +68,87 @@ node scripts/cli.mjs mc_shutdown
 | --- | --- | --- |
 | `message` | `"hello"` | 去掉首尾空白后 1–256 个字符 |
 
-以 `/` 开头的内容会被拒绝，命令请用 `mc_client_command`（它走命令事件，不触发聊天事件）。`§` 和控制字符同样会被拒绝，因为服务端会因非法聊天字符踢出玩家。发送成功只表示消息已发出，服务端是否收到、插件如何处理，请用 `mc_logs`（`target: "server"`）或截图确认。`mc_chat` 也可放进 `mc_run_scenario`。
+以 `/` 开头的内容会被拒绝，命令请用 `mc_client_command`（它走命令事件，不触发聊天事件）。`§` 和控制字符同样会被拒绝，因为服务端会因非法聊天字符踢出玩家。发送成功只表示消息已发出，服务端是否收到、插件如何处理，请用 `mc_events`（客户端收到的回显和回复）、`mc_logs`（`target: "server"`）或截图确认。`mc_chat` 也可放进 `mc_run_scenario`。
+
+## 玩家动作与容器点击
+
+`mc_interact` 做一次玩家动作，`mc_input` 按住一段时间。两者都是把按键状态交给原版的按键处理代码，所以服务端看到的与真实玩家相同：
+
+| `mc_interact` 的 `action` | 等同于 |
+| --- | --- |
+| `attack` / `use` | 左键 / 右键点一下 |
+| `drop` / `drop_stack` | Q 丢一个 / Ctrl+Q 丢整组 |
+| `swap_hands` | F 交换主副手 |
+| `pick` | 中键选取准星指向的方块或实体 |
+| `inventory` | E 打开背包；骑乘时打开坐骑的背包 |
+| `close_screen` | Esc。界面执行自己的关闭逻辑（告示牌提交文字、对话框执行取消动作）；Esc 关不掉的界面会报错 |
+| `force_close_screen` | 直接丢弃当前界面，不执行其关闭逻辑。仅用于测试收尾 |
+
+- 按住 `attack` 挖方块时，服务端依次收到开始和完成；中途松手才会收到中止。旧版本每次都会多发一个中止包。
+- `mc_input` 同时给出 `sneak` 和 `use`/`attack` 时，点击会晚一个 tick 发出，保证服务端先知道潜行状态。
+- 有界面打开时，世界内的动作会被拒绝（真实玩家也做不了）。
+
+`mc_click_slot` 覆盖原版的全部槽位点击方式，返回当前鼠标上拿着的物品（`carried`）：
+
+| `mode` | `button` | 等同于 |
+| --- | --- | --- |
+| `PICKUP` | 0 / 1 | 左键 / 右键。`slot` 为 `-999` 表示点窗口外，丢出鼠标上的物品（0 全部，1 一个） |
+| `QUICK_MOVE` | 0 / 1 | Shift + 左键 / 右键 |
+| `SWAP` | 0–8 或 40 | 鼠标停在该槽位时按数字键 1–9；40 为副手键 |
+| `THROW` | 0 / 1 | 鼠标停在该槽位时按 Q / Ctrl+Q |
+| `CLONE` | 2 | 中键（创造模式复制） |
+| `PICKUP_ALL` | 0 | 双击，把同类物品收集到鼠标上 |
+
+`mc_drag_slots` 把鼠标上的物品拖过若干槽位：`button` 0 为左键拖拽（平分），1 为右键拖拽（每格一个），2 为中键拖拽（创造模式）。`mc_container_button` 按下不属于槽位也不是控件的菜单按钮：附魔台选项 0–2、切石机配方序号、织布机图案序号、讲台翻页和取书。创造模式物品栏是纯客户端菜单，槽位操作会被拒绝。
+
+## 按键、文字与鼠标
+
+这三个工具把输入送进游戏处理真实窗口事件的同一入口，因此界面、控件和按键绑定的反应与真人操作一致。
+
+- **`mc_key`**：`key` 可以是按键绑定名（`key.drop`、`key.swapOffhand`、`key.playerlist`、`key.chat`、`key.command`、`key.advancements`、`key.hotbar.1` 等）或键名（`escape`、`enter`、`tab`、`backspace`、方向键、字母数字、`f1`–`f12` 等）。`modifiers` 可带 `shift`、`ctrl`、`alt`。`holdMs` 保持按下（最多 5000 ms），调用立即返回并自动松开，`mc_status.keysRemainingMs` 为 0 表示已松开。例如 `{"key":"key.playerlist","holdMs":3000}` 后截图即可看到玩家列表。移动、攻击、使用仍由 `mc_input`/`mc_interact` 负责；全屏键和旁白热键（Ctrl+B）被禁用。
+- **`mc_type`**：向当前界面的焦点输入框逐字符输入，换行等同按回车。`replace: true` 先全选再输入，用于替换已有内容。适用于铁砧改名、告示牌、书与笔、聊天框、对话框输入框。返回焦点控件及其当前文本。
+- **`mc_mouse`**：在已打开的界面内用 GUI 坐标操作鼠标。`action` 为 `move`（悬停，提示框会出现在截图里）、`click`（`count: 2` 为双击）、`down`/`up`（跨调用按住以拖拽）、`scroll`。坐标来自 `mc_status`：`widgets` 里每个控件有 `x`、`y`、`width`、`height`，容器界面的每个槽位有中心点 `x`、`y`，`gui` 给出界面尺寸和当前鼠标位置。
+
+`mc_ui_click` 仍按 `index` 点击顶层控件；嵌套在列表或滚动区域里的控件 `index` 为 `null`，用 `mc_mouse` 按坐标点击。
+
+## 客户端设置
+
+`mc_options` 不带参数时返回全部可调设置；`set` 像设置界面那样修改并保存到测试客户端自己的 `options.txt`，服务端可见的项会立即发给服务端（Paper 触发 `PlayerClientOptionsChangeEvent`）；`reset: true` 先恢复默认值。
+
+| 设置 | 取值 | 说明 |
+| --- | --- | --- |
+| `language` | `en_us`、`zh_cn` 等 | 会重新加载资源；用 `mc_wait` 等 `loading` 变回 false |
+| `viewDistance`、`simulationDistance` | 整数 | |
+| `chatVisibility` | `FULL`、`SYSTEM`、`HIDDEN` | 设为 `HIDDEN` 后服务端会拒绝该玩家的聊天和命令 |
+| `chatColors`、`allowServerListing` | 布尔 | |
+| `mainHand` | `LEFT`、`RIGHT` | |
+| `skinParts` | `{cape, jacket, leftSleeve, rightSleeve, leftPantsLeg, rightPantsLeg, hat}` | 可只给要改的部件 |
+| `particles` | `ALL`、`DECREASED`、`MINIMAL` | |
+| `guiScale` | 0 为自动 | 默认固定为 2；设为 0 后界面会随截图分辨率放大，高分辨率截图里的文字更易读 |
+| `fov`、`gamma` | 30–110、0–1 | |
+| `autoJump`、`bobView` | 布尔 | |
+| `hideGui`、`debugOverlay`、`advancedItemTooltips` | 布尔 | 对应 F1、F3、F3+H |
+
+超出范围或当前窗口无法显示的值会报错，不会被悄悄改成别的值。全屏、音量、旁白、帧率上限等可能影响隐藏窗口、发出声音或干扰采集的设置不开放。
+
+## 读回与等待
+
+- **`mc_status`** 除连接、位置和界面外，还包含：
+  - `player`：血量、饱食度、氧气、护甲、经验、药水效果、游戏模式、所在维度、是否飞行/滑翔/游泳/死亡、坐骑、主副手物品。
+  - `target`：准星指向的方块（类型、坐标、朝向面）或实体（类型、id、名称、距离）。
+  - `hud`：当前显示的动作栏、标题、副标题、Boss 栏，以及 HUD 和调试界面是否显示。
+  - `carried`：鼠标上拿着的物品。
+  - 可选的 `include`：`tooltips`（每个物品的完整提示框文字）、`scoreboard`（侧边栏标题和各行）、`tablist`（列表头尾和玩家）、`entities`（24 格内的实体）。
+- **`mc_events`** 按顺序返回客户端收到的内容：`chat`（玩家消息）、`system`（服务端消息）、`client`（客户端反馈）、`actionbar`、`title`、`subtitle`。每条有序号，传 `since` 只取更新的；带点击动作的文字会列出 `clicks`（动作、值、悬停文字）。缓冲区保留最近 500 条。
+- **`mc_chat_click`** 点击某条消息里的可点击文字：执行其命令、发送自定义点击动作或打开对话框。打开链接、文件和写剪贴板不会真的执行，只返回其内容。
+- **`mc_tab_complete`** 像聊天框那样请求命令补全，包括服务端插件提供的补全。
+- **`mc_wait`** 等到条件成立再返回，取代固定时长的等待：状态条件（`path` 加 `equals`/`min`/`max`/`contains`/`matches`）或消息条件（`event`: `{types, contains, matches}`，默认只看调用之后到达的消息）。默认超时 5 秒，最长 30 秒；超时会报错并给出最后看到的值。
+
+例如等一条服务端回复：`{"event":{"types":["system"],"contains":"传送成功"},"timeoutMs":5000}`；等界面打开：`{"path":"screen","contains":"ContainerScreen"}`。
+
+## 断线与重连
+
+`mc_connection` 的 `disconnect` 等同暂停菜单的“断开连接”，服务端收到正常退出；`connect` 重新加入配置的本地测试服，被踢出或连接失败后同样可用，调用后立即返回，用 `mc_wait` 等 `connected` 为 true。被踢时断开界面上的理由可从 `mc_status.widgets` 读到。`resourcePacks` 决定加入前如何回应服务端资源包：`prompt` 重新弹出确认窗（可再次测试接受或拒绝），`enabled` 自动接受，`disabled` 自动拒绝。
 
 ## 平滑转动视角
 
@@ -161,7 +247,8 @@ node --test tests/*.test.mjs
 - 启动器使用独立离线测试身份，只连接本机已配置的 offline-mode 测试服；不会修改服务器认证设置。正版服需要另外接入合法账号启动流程。
 - 隐藏客户端仍需显卡和图形会话，不是无 GPU 的纯服务端机器人。默认 960×600、30 FPS、2 GiB 最大堆内存，仍会消耗 GPU/RAM。
 - 控制端仅监听 127.0.0.1，使用每次启动生成的随机令牌。普通安装该 mod 但未启用 dedicated JVM 参数时不会启用接口或隐藏窗口。
-- 一次输入或转动最多 10 秒；游戏线程恢复执行时也会检查真实时间并释放过期输入。失去连接、菜单打开和场景结束都会释放输入并结束转动。
+- 尚未覆盖：插件消息通道（plugin channel）的收发、同一个 MCP 服务内的第二个测试玩家（需要另起一份 `MCBRIDGE_CONFIG`）、创造模式物品栏的槽位操作、旁观者菜单、配方书点击。鞘翅起飞、创造模式双击跳跃飞行只能靠场景里的短按时序触发，未专门支持。
+- 一次输入或转动最多 10 秒，`mc_key` 按住最多 5 秒；游戏线程恢复执行时也会检查真实时间并释放过期输入。失去连接、菜单打开和场景结束都会释放输入并结束转动。
 - 首次连接看到资源包确认窗口时，先看 `mc_status.widgets`，再以当前 screen 类名和索引调用 `mc_ui_click`。
 - JAR 暂存不代表已加载；不做危险的插件热卸载或通用 `/reload`。现有服务器生命周期由项目原有启动流程管理。
 - 启动失败查看 `mc_logs` 的 `launcher`；已有进程尚在启动/退出时会拒绝重复启动。普通退出使用 `mc_shutdown`，无需操作桌面。

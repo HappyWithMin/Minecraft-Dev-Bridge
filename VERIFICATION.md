@@ -44,6 +44,27 @@
 - 望远镜减速分支只按 26.3 字节码核对，未实机测试。
 - 十项 Node 自动化测试通过。
 
+## 输入、读回与设置（2026-11-26）
+
+使用临时目录中的一次性本地 Paper 26.3（build 248）平坦世界测试服、独立测试身份和一个只记录事件的探针插件实测，未启动或改动原有测试服；探针插件把收到的 Bukkit/Paper 事件写进服务端日志，每项检查都以服务端实际触发的事件为准。未保存证据文件。
+
+- 新增和修改的全部 mixin 正常加载；全程 `hidden=true`、`focused=false`、`mouseGrabbed=false`。
+- 挖掘：按住攻击挖泥土只触发 `BlockDamage` 和 `BlockBreak`，不再有多余的 `BlockDamageAbort`；挖黑曜石中途松开恰好一次中止。
+- 潜行 + 使用：一次 `mc_input` 中同时给出时，对箱子是潜行放置方块而不是打开箱子，对实体的交互事件带 `sneaking=true`。
+- `mc_interact`：Q 丢一个、Ctrl+Q 丢整组、F 交换主副手、E 打开背包；有界面时世界内动作被拒绝；Esc 关闭箱子时服务端收到关闭事件。
+- 容器点击：数字键（`NUMBER_KEY`）、副手键（`SWAP_OFFHAND`）、Q / Ctrl+Q（`DROP` / `CONTROL_DROP`）、双击收集（`DOUBLE_CLICK`）、右键拖拽（`InventoryDragEvent SINGLE`）、左键拖拽（`EVEN`）、点窗口外丢出鼠标上的物品；无效按钮被拒绝；创造模式物品栏的槽位操作被拒绝。附魔台选项触发 `EnchantItemEvent`。
+- 文字输入：聊天框输入并回车（含中文）触发 `AsyncChatEvent`；铁砧改名触发 `PrepareAnvilEvent` 并取出改名后的物品；告示牌两行文字触发 `SignChangeEvent`；书写一页、署名后触发 `PlayerEditBookEvent signing=true`；服务端对话框的嵌套输入框和复选框经坐标点击、输入后提交，`PlayerCustomClickEvent` 收到 `{agree:1b,name:"Probe Name"}`。
+- 鼠标：按槽位坐标右键、Shift + 左键分别触发 `RIGHT`、`SHIFT_LEFT`；悬停后截图可见物品提示框（含 lore）。
+- 按键：F1、F3 切换 HUD 与调试界面；按住 Tab 1.5 秒后自动松开，按住期间截图可见玩家列表；数字键切换快捷栏；全屏键、Ctrl+B、移动键和未知键名被拒绝。
+- 设置：视距、主手、皮肤部件、粒子、聊天颜色、语言的变化都触发 `PlayerClientOptionsChangeEvent` 且数值正确；越界值和当前窗口无法显示的 GUI 缩放被拒绝而不是被改成别的值；`reset` 恢复全部默认值并再次同步给服务端。
+- 读回：标题、副标题、动作栏、`tellraw` 消息（含点击命令和悬停文字）进入 `mc_events`；`mc_chat_click` 以玩家身份执行该命令；`status` 正确给出当前标题、Boss 栏进度、记分板侧边栏各行的顺序和分数、玩家列表、药水效果、准星指向的方块及朝向面、附近带自定义名称的实体、物品的完整提示框。
+- `mc_tab_complete` 返回探针插件提供的补全和原版命令名。
+- `mc_wait` 在事件或状态条件成立时返回（约 0.7 秒），超时时报出最后看到的值；场景中的等待步骤和 `contains`/`matches` 断言通过。
+- 断线重连：`disconnect` 触发 `PlayerQuitEvent DISCONNECTED`，`connect` 不重启进程重新加入；被踢出后从断开界面读到踢出理由，再次连接成功。
+- 桌面隔离：资源包界面的“打开包文件夹”被拦截并记录；视频设置里点击全屏后窗口仍隐藏、渲染尺寸不变，`options.txt` 仍为 `fullscreen:false`；客户端内复制粘贴使用私有剪贴板，粘贴读不到系统剪贴板内容。
+- 回归：移动 + 疾跑 + 跳跃、`mc_stop`、拉弓射箭、攻击实体、平滑转动、切换视角、1080p 截图、连续采集与渲染设置恢复、失败场景释放输入和按住的按键，均与改动前一致。
+- 十三项 Node 自动化测试通过。
+
 ## 证据
 
 - [安装后 MCP 验证与停止测试](evidence/installed-mcp-check.json)

@@ -78,6 +78,51 @@ test('chat messages are length-bounded and usable inside scenarios',async()=>{
   }
 });
 
+test('container, key, text, mouse, option and connection tools validate their arguments',()=>{
+  const schema=name=>definitions.find(t=>t.name===name).inputSchema;
+  const cases={
+    mc_click_slot:[[{containerId:1,slot:-999,button:1,mode:'PICKUP'},{containerId:1,slot:3,button:40,mode:'SWAP'},{containerId:1,slot:0,button:0,mode:'PICKUP_ALL'}],
+      [{containerId:1,slot:-1000,button:0,mode:'PICKUP'},{containerId:1,slot:0,button:0,mode:'QUICK_CRAFT'},{containerId:1,slot:0,button:41,mode:'SWAP'},{containerId:1,slot:0,mode:'PICKUP'}]],
+    mc_drag_slots:[[{containerId:1,slots:[1,2,3],button:1}],[{containerId:1,slots:[],button:0},{containerId:1,slots:[1,1],button:0},{containerId:1,slots:[1],button:3}]],
+    mc_container_button:[[{containerId:1,button:2}],[{containerId:1,button:256},{button:0}]],
+    mc_key:[[{key:'key.drop',modifiers:['ctrl'],holdMs:0},{key:'escape'}],[{key:''},{key:'e',holdMs:5001},{key:'e',modifiers:['meta']},{key:'e',modifiers:['ctrl','ctrl']}]],
+    mc_type:[[{text:'line one\nline two',replace:true},{text:''}],[{text:'x'.repeat(1025)},{text:'a',replace:'yes'},{}]],
+    mc_mouse:[[{action:'click',x:10.5,y:20,button:'right',count:2,modifiers:['shift']},{action:'scroll',scrollY:-3},{action:'up'}],
+      [{action:'drag'},{action:'click',button:'x'},{action:'click',count:3},{action:'move',x:-1,y:0},{}]],
+    mc_options:[[{},{set:{viewDistance:4,skinParts:{hat:false}},reset:true}],[{set:'viewDistance'},{reset:1},{other:true}]],
+    mc_status:[[{},{include:['tooltips','entities']}],[{include:['chat']},{include:'tooltips'}]],
+    mc_events:[[{},{since:12,limit:50,types:['chat','title'],contains:'x'}],[{limit:0},{types:['sound']},{since:-1}]],
+    mc_chat_click:[[{seq:3},{seq:3,index:1}],[{seq:0},{index:1},{seq:1,index:16}]],
+    mc_tab_complete:[[{text:'/warp '}],[{text:''},{text:'x'.repeat(257)},{}]],
+    mc_connection:[[{action:'disconnect'},{action:'connect',resourcePacks:'prompt'}],[{action:'kick'},{action:'connect',resourcePacks:'ask'},{}]],
+    mc_interact:[[{action:'drop_stack'},{action:'swap_hands'},{action:'pick'},{action:'force_close_screen'}],[{action:'throw'},{}]]
+  };
+  for(const [name,[good,bad]] of Object.entries(cases)) {
+    for(const v of good)validate(v,schema(name));
+    for(const v of bad)assert.throws(()=>validate(v,schema(name)),`${name} ${JSON.stringify(v)}`);
+  }
+});
+
+test('assertions support contains and matches, and waits are checked before the client is contacted',async()=>{
+  const state={screen:'net.minecraft.client.gui.screens.inventory.AnvilScreen',hud:{title:null},slots:[{name:'Probe Blade',tooltip:['Probe Blade','lore line']}]};
+  assert.equal(checkAssertion(state,{path:'screen',contains:'AnvilScreen'}).passed,true);
+  assert.equal(checkAssertion(state,{path:'screen',matches:'Anvil(Screen)?$'}).passed,true);
+  assert.equal(checkAssertion(state,{path:'slots.0.tooltip',contains:'lore line'}).passed,true);
+  assert.throws(()=>checkAssertion(state,{path:'screen',contains:'Chest'}),/failed/);
+  assert.throws(()=>checkAssertion(state,{path:'hud.title',contains:''}),/failed/);
+  assert.throws(()=>checkAssertion(state,{path:'screen',matches:'('}),/regular expression/);
+  assert.throws(()=>checkAssertion(state,{path:'screen',contains:5}),/must be a string/);
+  assert.throws(()=>checkAssertion(state,{path:'screen'}),/requires path and one of/);
+  await assert.rejects(execute('mc_wait',{path:'screen',matches:'('},{}),/regular expression/);
+  await assert.rejects(execute('mc_wait',{timeoutMs:100},{}),/requires path and one of/);
+  await assert.rejects(execute('mc_wait',{path:'screen',equals:null,event:{contains:'x'}},{}),/not both/);
+  // Conditional waits share the scenario's 45 second budget with fixed waits.
+  const long={tool:'mc_wait',args:{path:'screen',equals:null,timeoutMs:30000}};
+  await assert.rejects(execute('mc_run_scenario',{name:'budget',steps:[long,long]},{}),/45000/);
+  await assert.rejects(execute('mc_run_scenario',{name:'bad-key',steps:[{tool:'mc_key',args:{key:'e',holdMs:9000}}]},{}),/holdMs/);
+  await assert.rejects(execute('mc_connection',{action:'connect'},{serverHost:'example.com',serverPort:25565}),/local development server/);
+});
+
 test('assertions reject missing fields and distinguish numeric and boolean values',()=>{
   assert.equal(checkAssertion({player:{x:4}}, {path:'player.x',min:3,max:5}).passed,true);
   assert.throws(()=>checkAssertion({connected:false},{path:'connected',equals:true}),/failed/);
