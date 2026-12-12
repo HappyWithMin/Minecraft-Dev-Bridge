@@ -8,7 +8,7 @@
     {
       "name": "minecraft-dev-bridge",
       "source": "./",
-      "description": "后台验证 Minecraft 26.3 插件的 MCP 工具与 minecraft-validation 技能。"
+      "description": "后台验证 Minecraft 26.3/26.4 插件的 MCP 工具与 minecraft-validation 技能。"
     }
   ]
 }

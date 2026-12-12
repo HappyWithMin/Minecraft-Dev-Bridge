@@ -149,6 +149,9 @@ test('players resolve to separate clients and scenarios check them before runnin
     await assert.rejects(execute('mc_run_scenario',{name:'p',steps:[{tool:'mc_chat',args:{message:'x',player:'A'},player:'B'}]},c),/disagree/);
     await assert.rejects(execute('mc_shutdown',{all:true,player:'Second'},c),/either player or all/);
     const stopped=await execute('mc_stop',{},c);assert.deepEqual(stopped,{ok:true,stopped:[],unreachable:[]});
+    // An assert without a player reads the default player.
+    const plain=await execute('mc_run_scenario',{name:'p',steps:[{assert:{path:'connected',equals:true}}]},{...c,clientPort:undefined});
+    assert.match(plain.error,/Probe has not been launched/);
     const report=await execute('mc_run_scenario',{name:'p',player:'Second',steps:[{tool:'mc_chat',args:{message:'x'}}]},c);
     assert.equal(report.passed,false);assert.equal(report.steps.length,0);assert.match(report.error,/fetch failed|ECONNREFUSED|ENOENT/);
     assert.match(report.stopError,/^Second: /);

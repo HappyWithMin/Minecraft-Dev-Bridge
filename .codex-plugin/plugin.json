@@ -1,8 +1,8 @@
 {
   "name": "minecraft-dev-bridge",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "license": "MIT",
-  "description": "后台验证 Minecraft 26.3 插件：独立隐藏客户端、服务端命令、游戏动作、菜单、真实截图与验证报告。",
+  "description": "后台验证 Minecraft 26.3/26.4 插件：独立隐藏客户端、服务端命令、游戏动作、菜单、真实截图与验证报告。",
   "author": {
     "name": "HappyWithMin",
     "url": "https://github.com/HappyWithMin"
@@ -20,7 +20,7 @@
   "interface": {
     "displayName": "Minecraft Dev Bridge",
     "shortDescription": "后台控制测试服与独立客户端，截图验证，不抢鼠标键盘。",
-    "longDescription": "使用本地 RCON 与 Fabric 26.3 控制桥，在独立隐藏客户端执行移动、视角、物品和菜单操作，获取真实游戏截图并保存验证记录。",
+    "longDescription": "使用本地 RCON 与 Fabric 26.3/26.4 控制桥，在独立隐藏客户端执行移动、视角、物品和菜单操作，获取真实游戏截图并保存验证记录。",
     "developerName": "HappyWithMin",
     "category": "Productivity",
     "capabilities": [

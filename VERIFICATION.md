@@ -77,6 +77,17 @@
 - 客户端数量上限生效（设为 2 时拒绝启动第三个）；`mc_shutdown` 带 `all` 关闭全部客户端，之后查询已停止的玩家得到连接错误而不是旧状态。
 - 十四项 Node 自动化测试通过。
 
+## Minecraft 26.4 与双版本构建（2026-12-12）
+
+客户端使用 PCL 格式安装的 `26.4-Fabric 0.20.1`（官方 26.4 客户端与 Fabric Loader 0.20.1，文件均按 Mojang/Fabric 公布的 SHA-1 校验）；服务端为一次性 Paper 26.4 build 64（ALPHA）和 Paper 26.3 build 273，均由 `tests/live/setup-server.mjs` 准备在 `%USERPROFILE%\.minecraft-dev-bridge\selftest` 下，未启动或改动原有测试服。
+
+- 同一份源码分别构建 `minecraft-dev-bridge-26.3.jar` 和 `-26.4.jar`；两版差异只在各自的 `Compat` 类和 26.4 专用的 `ShowWindowMixin`。
+- 26.4 客户端以默认的 Vulkan 后端运行（日志：`Using graphics backend Vulkan`），隐藏窗口下 1080p 截图和连续采集正常。
+- 首次在 26.4 上跑时发现：26.4 启动后会调用新增的 `Window.show()`，把隐藏窗口显示到桌面上（不抢焦点）。现由 `ShowWindowMixin` 只跳过其中的显示调用；实测套件开头新增“启动时隐藏、无焦点、未抓鼠标”的检查，第二个玩家也检查。
+- `tests/live` 实测套件（动作与容器、界面与读回、会话与隔离、多玩家，共 109 项）在 26.4 和 26.3 上各自全部通过，每次约 2 分钟。
+- 重建套件时发现并修复：不指定 `player` 的场景中，`assert` 步骤找不到客户端而报错（0.6.0 引入），已补单元测试。
+- 十四项 Node 自动化测试通过。
+
 ## 证据
 
 - [安装后 MCP 验证与停止测试](evidence/installed-mcp-check.json)

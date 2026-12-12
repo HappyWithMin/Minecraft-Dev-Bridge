@@ -1,0 +1,9 @@
+name: BridgeProbeEvents
+version: '1.0'
+main: probe.Probe
+api-version: '1.21.11'
+commands:
+  probegui:
+    description: Open a probe GUI
+  probetab:
+    description: Tab-completion probe

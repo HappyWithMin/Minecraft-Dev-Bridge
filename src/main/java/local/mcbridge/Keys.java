@@ -90,7 +90,7 @@ final class Keys {
         int keycode=SDLKeyboard.SDL_GetKeyFromScancode(scancode,(short)0,false);
         if(mods.contains("ctrl")&&keycode=='b')throw new IllegalArgumentException("Ctrl+B is blocked: it toggles the narrator, which speaks on the real desktop");
         for(Held h:HELD)if(h.key!=null&&h.key.equals(key))throw new IllegalStateException("Key is already held; wait for keysRemainingMs=0 or call mc_stop");
-        KeyEvent event=new KeyEvent(scancode,keycode,bits);
+        KeyEvent event=Compat.keyEvent(scancode,keycode,bits);
         int[] codes=new int[mods.size()+1];codes[0]=scancode;
         for(int i=0;i<mods.size();i++)codes[i+1]=MODIFIERS.get(mods.get(i));
         for(int code:codes)DOWN.merge(code,1,Integer::sum);
@@ -168,7 +168,7 @@ final class Keys {
 
     /** Press and release in one go, for keys whose effect in a screen is immediate. */
     private static void tap(Minecraft mc,long window,int scancode,int bits,int modifierScancode) {
-        KeyEvent event=new KeyEvent(scancode,SDLKeyboard.SDL_GetKeyFromScancode(scancode,(short)0,false),bits);
+        KeyEvent event=Compat.keyEvent(scancode,SDLKeyboard.SDL_GetKeyFromScancode(scancode,(short)0,false),bits);
         if(modifierScancode>=0)DOWN.merge(modifierScancode,1,Integer::sum);
         try {
             mc.keyboardHandler.keyPress(window,InputConstants.PRESS,event);
@@ -191,7 +191,7 @@ final class Keys {
         var window=mc.getWindow();
         long handle=window.handle();
         double sx=window.getScreenWidth()/(double)window.getGuiScaledWidth(), sy=window.getScreenHeight()/(double)window.getGuiScaledHeight();
-        double oldX=mc.mouseHandler.xpos()/sx, oldY=mc.mouseHandler.ypos()/sy;
+        double oldX=mc.mouseHandler.getScaledXPos(window), oldY=mc.mouseHandler.getScaledYPos(window);
         if(r.has("x")!=r.has("y"))throw new IllegalArgumentException("x and y must be given together");
         if(action.equals("move")&&!r.has("x"))throw new IllegalArgumentException("move requires x and y");
         if(r.has("x")) {

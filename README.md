@@ -16,6 +16,7 @@
 - 条件等待（等到某状态或某条消息出现，带超时），断言支持包含和正则。
 - 同一个 MCP 服务里同时控制多个测试玩家（交易、组队、PvP、可见性等多人场景），场景可以在玩家之间交替操作和断言。
 - 平滑转动视角：逐帧把鼠标位移送进原版的灵敏度换算和转向代码，效果等同真实玩家移动鼠标。
+- 支持 Minecraft Java 版 26.3 和 26.4，按启动配置自动选用对应的桥接模组。
 - 默认 1080p、最高 4K 的实际渲染截图，MCP 直接返回图像；完成后自动恢复原分辨率。
 - 后台连续帧采集，保存无损 PNG、逐帧时间/游戏状态、漏采统计，以及可播放和逐帧检查的离线页面。
 - 场景串行执行、状态断言、失败清理和 JSON 验证记录。
@@ -212,10 +213,10 @@ node scripts/cli.mjs mc_shutdown
 ### 前置要求
 
 - Windows、Node.js 22+、JDK 25、可用的显卡和图形会话。
-- 已安装且依赖完整的 Fabric 26.3 启动配置（启动器 `versions/<名称>/<名称>.json` 必须是已解析的完整配置，不支持 `inheritsFrom`）。
+- 已安装且依赖完整的 Fabric 启动配置，Minecraft **26.3**（Fabric Loader ≥0.19.5）或 **26.4**（Fabric Loader ≥0.20.1）。启动器 `versions/<名称>/<名称>.json` 必须是已解析的完整配置，不支持 `inheritsFrom`；PCL 安装的版本即是如此。Minecraft 版本取自该文件的 `clientVersion`（PCL 会写入），其他启动器可在配置里加 `"minecraftVersion": "26.4"`。
 - 本机测试服：`server.properties` 中 `online-mode=false`；需要 `mc_server_command` 时还要开启 `enable-rcon` 并设置 `rcon.password`。
 
-仓库自带已构建的 `dist/minecraft-dev-bridge-26.3.jar`，普通使用无需构建。
+仓库自带已构建的 `dist/minecraft-dev-bridge-26.3.jar` 和 `dist/minecraft-dev-bridge-26.4.jar`，启动时按启动配置的版本自动选用，普通使用无需构建。测试服的版本要与客户端一致。
 
 ### Claude Code
 
@@ -240,19 +241,32 @@ codex plugin add minecraft-dev-bridge@minecraft-dev-bridge
 配置保存在 `%USERPROFILE%\.minecraft-dev-bridge\config.json`（`MCBRIDGE_CONFIG` 可指定其他文件），与插件安装位置无关，两个宿主共用。未配置时，任一工具都会返回 `Run setup first`，并给出插件内 `setup.mjs` 的完整命令；技能会引导 agent 向你询问路径后执行。也可以在任意一份仓库副本中手动运行（参数换成本机路径）：
 
 ```powershell
-node scripts/setup.mjs 'D:\Minecraft\.minecraft' 'Fabric 26.3' 'D:\test-server' 'C:\Program Files\Java\jdk-25'
+node scripts/setup.mjs 'D:\Minecraft\.minecraft' '26.4-Fabric 0.20.1' 'D:\test-server' 'C:\Program Files\Java\jdk-25'
 ```
 
-setup 不覆盖现有配置。默认测试角色为 `CodexProbe`，独立游戏目录为 `%USERPROFILE%\.minecraft-dev-bridge\runtime\client`；需要时直接编辑配置文件。启动时只借用该 Fabric 配置的游戏和依赖，**不加载其中的其他模组**，原游戏目录不受影响。
+setup 不覆盖现有配置。换版本时把配置里的 `version` 改成另一个启动配置的名称，并让 `serverDir` 指向同版本的测试服。默认测试角色为 `CodexProbe`，独立游戏目录为 `%USERPROFILE%\.minecraft-dev-bridge\runtime\client`；需要时直接编辑配置文件。启动时只借用该 Fabric 配置的游戏和依赖，**不加载其中的其他模组**，原游戏目录不受影响。
 
 ## 从源码构建与本地开发
 
 ```powershell
-node scripts/build.mjs
+node scripts/build.mjs 'Fabulously Optimized 26.3' '26.4-Fabric 0.20.1'
 node --test tests/*.test.mjs
 ```
 
-构建直接使用 Fabric 26.3 启动配置里的游戏/Fabric/Mixin 编译依赖，输出 `dist/minecraft-dev-bridge-26.3.jar`。Minecraft 26.3 已去除混淆；本构建无需映射和 Gradle。
+`build.mjs` 接受一个或多个启动配置名称（不给则用配置里的 `version`），按各自的 Minecraft 版本分别编译，输出 `dist/minecraft-dev-bridge-<版本>.jar`。26.x 已去除混淆，直接用启动配置里的游戏、Fabric 和 Mixin 依赖编译，无需映射和 Gradle。
+
+源码分两层：`src/main` 是所有版本共用的代码；`src/v26_3`、`src/v26_4` 各有一个 `Compat` 类，收纳两个版本之间的 API 差异（按键事件构造、控件可见性、富文本遍历、命令补全）。只在某个版本存在的注入点放在该版本目录的 `mixin` 下，构建时自动加入该版本的 mixin 列表，例如 26.4 新增的“启动后显示窗口”调用由 `v26_4` 里的 `ShowWindowMixin` 拦截。支持新版本时：在 `scripts/paths.mjs` 的 `supportedVersions` 登记，新建 `src/v<版本>`，编译并跑实机测试。
+
+### 实机测试
+
+`tests/live` 是一套在真实客户端和服务端上跑的检查（共 109 项），每项都以服务端实际触发的事件为准：
+
+```powershell
+node tests/live/setup-server.mjs 26.4 '26.4-Fabric 0.20.1'
+node tests/live/run.mjs "$env:USERPROFILE\.minecraft-dev-bridge\selftest\paper-26.4\bridge-config.json"
+```
+
+`setup-server.mjs` 下载该版本最新的 Paper 构建并校验 SHA-256，放在 `%USERPROFILE%\.minecraft-dev-bridge\selftest\paper-<版本>`，编译一个只记录事件的探针插件（`tests/live/probe`，切勿装到真实服务器），并在同一目录写一份独立的桥接配置。`run.mjs` 启动这个测试服、跑完所有检查、再关闭客户端和测试服，约 2 分钟；可在末尾指定只跑 `actions`、`screens`、`session`、`multiplayer` 中的某几组。它不读写主配置，也不碰其他服务器。
 
 本地克隆可直接作为市场安装：`claude plugin marketplace add <克隆目录>` 或 `codex plugin marketplace add <克隆目录>`，安装命令同上。Claude Code 对本地目录市场直接读取该目录（`claude plugin list` 显示 `Read from`），Codex 会复制到自己的缓存；修改后把 `.claude-plugin/plugin.json` 与 `.codex-plugin/plugin.json` 的 `version` 一起加一，再执行各自的更新命令。从 GitHub 安装时两边都使用缓存副本。Claude Code 也可用 `claude --plugin-dir <克隆目录>` 临时试用。在仓库中打开 Claude Code 时，`.claude/settings.json` 会屏蔽根目录 `.mcp.json` 的项目级加载，避免与已安装插件重复。
 
@@ -260,7 +274,7 @@ node --test tests/*.test.mjs
 
 ## 边界与恢复
 
-- 当前客户端**仅支持 Java 26.3**，Fabric Loader >=0.19.5，JDK 25。1.12.2、其他版本和加载器需要单独适配。
+- 客户端支持 **Java 版 26.3 和 26.4**（Fabric，JDK 25）。26.4 默认用 Vulkan 渲染，隐藏窗口和截图在 Vulkan 下均已实测；26.3 用 OpenGL。更早的版本是混淆过的，需要映射和另一套适配；Forge/NeoForge 未支持。
 - 启动器使用独立离线测试身份，只连接本机已配置的 offline-mode 测试服；不会修改服务器认证设置。正版服需要另外接入合法账号启动流程。
 - 隐藏客户端仍需显卡和图形会话，不是无 GPU 的纯服务端机器人。默认 960×600、30 FPS、2 GiB 最大堆内存，仍会消耗 GPU/RAM。
 - 控制端仅监听 127.0.0.1，使用每次启动生成的随机令牌。普通安装该 mod 但未启用 dedicated JVM 参数时不会启用接口或隐藏窗口。
@@ -274,11 +288,12 @@ node --test tests/*.test.mjs
 ## 技术依据
 
 - [Fabric 26.3 版本说明](https://www.fabricmc.net/2026/09/15/263.html)
+- [Fabric 26.4 版本说明](https://fabricmc.net/2026/12/08/264.html)
 - [MCP stdio 传输规范](https://modelcontextprotocol.io/specification/2025-06-18/basic/transports)
 - [Codex 插件打包说明](https://developers.openai.com/plugins/build/plugins)
 - [Claude Code 插件说明](https://code.claude.com/docs/en/plugins/manifest-reference)
 
-实际客户端 API 以 26.3 jar 的 `javap` 结果和真实运行验证为准。
+实际客户端 API 以各版本 jar 的 `javap` 结果和真实运行验证为准。
 
 ## 许可证
 

@@ -1,8 +1,6 @@
 package local.mcbridge;
 
 import com.google.gson.*;
-import com.mojang.brigadier.ParseResults;
-import com.mojang.brigadier.StringReader;
 import com.mojang.brigadier.suggestion.Suggestion;
 import local.mcbridge.mixin.BossAccess;
 import local.mcbridge.mixin.HudAccess;
@@ -10,7 +8,6 @@ import local.mcbridge.mixin.ScreenAccess;
 import local.mcbridge.mixin.TabAccess;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.screens.Screen;
-import net.minecraft.client.multiplayer.ClientSuggestionProvider;
 import net.minecraft.client.multiplayer.PlayerInfo;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.network.chat.ClickEvent;
@@ -48,14 +45,13 @@ public final class Observe {
     public static void record(String type,Component component) {
         if(!Bridge.enabled()||component==null)return;
         List<Click> clicks=new ArrayList<>();
-        component.visit((style,text)->{
+        Compat.forEachStyled(component,(style,text)->{
             ClickEvent click=style.getClickEvent();
             if(click!=null&&clicks.size()<16) {
                 HoverEvent hover=style.getHoverEvent();
                 clicks.add(new Click(text,click,hover instanceof HoverEvent.ShowText show?show.value().getString():null));
             }
-            return Optional.empty();
-        },Style.EMPTY);
+        });
         if(EVENTS.size()>=CAPACITY)EVENTS.removeFirst();
         EVENTS.addLast(new Event(++sequence,Bridge.currentTick(),Instant.now().toString(),type,component.getString(),clicks));
     }
@@ -133,9 +129,8 @@ public final class Observe {
         String input=command?text.substring(1):text;
         if(!command)throw new IllegalArgumentException("Completions are requested for commands; start the text with /");
         var connection=mc.player.connection;
-        ParseResults<ClientSuggestionProvider> parse=connection.getCommands().parse(new StringReader(input),connection.getSuggestionsProvider());
         // Plugin completions are answered by the server; do not wait for a reply that never comes.
-        connection.getCommands().getCompletionSuggestions(parse,input.length()).orTimeout(5,TimeUnit.SECONDS).whenComplete((suggestions,error)->mc.execute(()->{
+        Compat.completions(connection,input).orTimeout(5,TimeUnit.SECONDS).whenComplete((suggestions,error)->mc.execute(()->{
             if(error!=null) {result.completeExceptionally(new IllegalStateException(error instanceof TimeoutException?"The server did not answer the completion request within 5 seconds":"Completion failed: "+error.getMessage()));return;}
             JsonArray list=new JsonArray();
             for(Suggestion s:suggestions.getList()) {

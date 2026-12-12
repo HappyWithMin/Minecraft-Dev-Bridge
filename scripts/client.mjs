@@ -3,7 +3,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import net from 'node:net';
 import { spawn } from 'node:child_process';
-import { root, libraries } from './paths.mjs';
+import { libraries, minecraftVersion, bridgeJar } from './paths.mjs';
 
 export function properties(file) {
   return Object.fromEntries(fs.readFileSync(file,'utf8').split(/\r?\n/).filter(l=>l.trim()&&!/^\s*[#!]/.test(l)).map(l=>{const i=l.indexOf('=');return [l.slice(0,i).trim(),l.slice(i+1).trim()];}));
@@ -83,6 +83,8 @@ export async function launch(c) {
   if(Number(props['server-port'])!==c.serverPort)throw Error('Configured server port does not match server.properties');
   const {jars,profile}=libraries(c);
   if(!/fabric/.test(profile.mainClass))throw Error('Select a Fabric loader profile');
+  const mc=minecraftVersion(profile,c), modJar=bridgeJar(mc);
+  if(!fs.existsSync(modJar))throw Error(`The bridge mod has not been built for Minecraft ${mc}; run node scripts/build.mjs "${c.version}"`);
   const username=c.username;
   if(!PLAYER_NAME.test(username))throw Error('Invalid test player name');
   // Every client costs about 2 GB of memory and its own rendering, so the number running at once is capped.
@@ -92,17 +94,17 @@ export async function launch(c) {
   // The default player keeps its configured port; any other player gets a free one for this run.
   if(c.player)c={...c,clientPort:await freePort()};
   fs.mkdirSync(path.join(gameDir,'mods'),{recursive:true});
-  fs.copyFileSync(path.join(root,'dist','minecraft-dev-bridge-26.3.jar'),path.join(gameDir,'mods','minecraft-dev-bridge.jar'));
+  fs.copyFileSync(modJar,path.join(gameDir,'mods','minecraft-dev-bridge.jar'));
   fs.writeFileSync(path.join(gameDir,'bridge-token.txt'),crypto.randomBytes(32).toString('hex'),{mode:0o600});
   const options=path.join(gameDir,'options.txt');
   if(!fs.existsSync(options))fs.writeFileSync(options,'fullscreen:false\noverrideWidth:960\noverrideHeight:600\nguiScale:2\nrenderDistance:6\nsimulationDistance:5\nmaxFps:30\nenableVsync:false\npauseOnLostFocus:false\ninactivityFpsLimit:minimized\nonboardAccessibility:false\nskipMultiplayerWarning:true\njoinedFirstServer:true\ntutorialStep:none\nlang:zh_cn\nsoundCategory_master:0.0\n');
   const uuid=crypto.createHash('md5').update('OfflinePlayer:'+username).digest();uuid[6]=(uuid[6]&15)|48;uuid[8]=(uuid[8]&63)|128;
-  const args=['-Xms256M','-Xmx2G','-XX:StackShadowPages=32','--enable-native-access=ALL-UNNAMED','--add-exports','java.base/jdk.internal.misc=ALL-UNNAMED','-Dmcbridge.dedicated=true',`-Dmcbridge.port=${c.clientPort}`,'-cp',jars.join(path.delimiter),profile.mainClass,'--username',username,'--version','26.3','--gameDir',gameDir,'--assetsDir',path.join(c.minecraftRoot,'assets'),'--assetIndex',profile.assetIndex.id,'--uuid',uuid.toString('hex'),'--accessToken','0','--versionType','release','--width','960','--height','600','--quickPlayMultiplayer',`${c.serverHost}:${c.serverPort}`];
+  const args=['-Xms256M','-Xmx2G','-XX:StackShadowPages=32','--enable-native-access=ALL-UNNAMED','--add-exports','java.base/jdk.internal.misc=ALL-UNNAMED','-Dmcbridge.dedicated=true',`-Dmcbridge.port=${c.clientPort}`,'-cp',jars.join(path.delimiter),profile.mainClass,'--username',username,'--version',mc,'--gameDir',gameDir,'--assetsDir',path.join(c.minecraftRoot,'assets'),'--assetIndex',profile.assetIndex.id,'--uuid',uuid.toString('hex'),'--accessToken','0','--versionType','release','--width','960','--height','600','--quickPlayMultiplayer',`${c.serverHost}:${c.serverPort}`];
   const log=fs.openSync(path.join(gameDir,'launch.log'),'w');
   const child=spawn(path.join(c.javaHome,'bin','javaw.exe'),args,{cwd:gameDir,detached:true,windowsHide:true,stdio:['ignore',log,log]});
   try {await new Promise((resolve,reject)=>{child.once('spawn',resolve);child.once('error',reject);});}finally{fs.closeSync(log);}
   child.unref();
-  const state={pid:child.pid,username,port:c.clientPort,startedAt:new Date().toISOString(),gameDir};
+  const state={pid:child.pid,username,minecraftVersion:mc,port:c.clientPort,startedAt:new Date().toISOString(),gameDir};
   fs.writeFileSync(statePath,JSON.stringify(state,null,2));
   return {...state,player:username,message:`Starting hidden client; wait for mc_status${c.player?` with player "${username}"`:''} to report connected=true and inspect mc_logs if it does not.`};
 }

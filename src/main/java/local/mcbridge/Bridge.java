@@ -256,7 +256,7 @@ public class Bridge implements ClientModInitializer {
             Screen screen=mc.gui.screen();
             if(screen==null || !screen.getClass().getName().equals(string(r,"screen"))) throw new IllegalStateException("Screen changed; inspect status first");
             int i=integer(r,"index",0,screen.children().size()-1);
-            if(!(screen.children().get(i) instanceof AbstractWidget w) || !w.active || !w.visible)throw new IllegalArgumentException("Not an active widget");
+            if(!(screen.children().get(i) instanceof AbstractWidget w) || !w.active || !Compat.visible(w))throw new IllegalArgumentException("Not an active widget");
             MouseButtonEvent ev=new MouseButtonEvent(w.getX()+w.getWidth()/2.0,w.getY()+w.getHeight()/2.0,new MouseButtonInfo(1,0));
             boolean clicked=w.mouseClicked(ev,false);w.mouseReleased(ev);
             if(!clicked)throw new IllegalStateException("Widget did not accept click");
@@ -292,7 +292,7 @@ public class Bridge implements ClientModInitializer {
                 if(!Set.of("smooth","linear").contains(easing))throw new IllegalArgumentException("Unknown easing: "+easing);
                 // An absolute target turns the shorter way round; pitch stops at the vanilla limits.
                 turnYaw=relative?yaw:Mth.wrapDegrees(yaw-p.getYRot());
-                turnPitch=Mth.clamp(relative?p.getXRot()+pitch:pitch,-90,90)-p.getXRot();
+                turnPitch=Math.clamp(relative?p.getXRot()+pitch:pitch,-90.0,90.0)-p.getXRot();
                 turnedYaw=turnedPitch=0;turnLinear=easing.equals("linear");
                 turnNanos=TimeUnit.MILLISECONDS.toNanos(duration);turnStart=System.nanoTime();turning=true;
                 return obj("ok",true,"tick",tick,"deltaYaw",turnYaw,"deltaPitch",turnPitch);
@@ -390,7 +390,7 @@ public class Bridge implements ClientModInitializer {
     private static void widgets(GuiEventListener listener,Integer index,JsonArray out,int depth) {
         if(out.size()>=200)return;
         if(listener instanceof AbstractWidget w) {
-            JsonObject o=obj("index",index,"type",w.getClass().getSimpleName(),"text",w.getMessage().getString(),"active",w.active,"visible",w.visible,"x",w.getX(),"y",w.getY(),"width",w.getWidth(),"height",w.getHeight());
+            JsonObject o=obj("index",index,"type",w.getClass().getSimpleName(),"text",w.getMessage().getString(),"active",w.active,"visible",Compat.visible(w),"x",w.getX(),"y",w.getY(),"width",w.getWidth(),"height",w.getHeight());
             if(w instanceof EditBox box) {o.addProperty("value",box.getValue());o.addProperty("focused",box.isFocused());}
             out.add(o);
         }
@@ -401,7 +401,7 @@ public class Bridge implements ClientModInitializer {
         Set<String> include=new HashSet<>();
         if(r.has("include"))for(JsonElement e:r.getAsJsonArray("include"))include.add(e.getAsString());
         long flags=SDLVideo.SDL_GetWindowFlags(mc.getWindow().handle());
-        JsonObject s=obj("ok",true,"version","26.3","tick",tick,"frame",frame,"fps",mc.getFps(),"dedicated",true,"focused",(flags&SDLVideo.SDL_WINDOW_INPUT_FOCUS)!=0,"hidden",(flags&SDLVideo.SDL_WINDOW_HIDDEN)!=0,"mouseGrabbed",mc.mouseHandler.isMouseGrabbed(),"connected",mc.player!=null,"loading",mc.gui.overlay()!=null,"inputRemainingMs",Math.max(0,(inputUntil-System.nanoTime())/1000000),"keysRemainingMs",Keys.heldRemainingMs(),"turnRemainingMs",turning?Math.max(1,(turnStart+turnNanos-System.nanoTime())/1000000):0,"timestamp",Instant.now().toString());
+        JsonObject s=obj("ok",true,"version",Compat.MINECRAFT,"tick",tick,"frame",frame,"fps",mc.getFps(),"dedicated",true,"focused",(flags&SDLVideo.SDL_WINDOW_INPUT_FOCUS)!=0,"hidden",(flags&SDLVideo.SDL_WINDOW_HIDDEN)!=0,"mouseGrabbed",mc.mouseHandler.isMouseGrabbed(),"connected",mc.player!=null,"loading",mc.gui.overlay()!=null,"inputRemainingMs",Math.max(0,(inputUntil-System.nanoTime())/1000000),"keysRemainingMs",Keys.heldRemainingMs(),"turnRemainingMs",turning?Math.max(1,(turnStart+turnNanos-System.nanoTime())/1000000):0,"timestamp",Instant.now().toString());
         Screen screen=mc.gui.screen();
         s.addProperty("screen",screen==null?null:screen.getClass().getName());
         JsonArray widgets=new JsonArray();

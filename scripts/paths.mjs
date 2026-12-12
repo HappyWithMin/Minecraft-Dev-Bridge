@@ -6,8 +6,18 @@ import { fileURLToPath } from 'node:url';
 export const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 export const configPath = process.env.MCBRIDGE_CONFIG || path.join(os.homedir(), '.minecraft-dev-bridge', 'config.json');
 export function config() {
-  if (!fs.existsSync(configPath)) throw Error(`Run setup first; missing ${configPath}. Setup: node "${path.join(root, 'scripts', 'setup.mjs')}" <minecraftRoot> <resolved Fabric 26.3 version> <serverDir> <javaHome>`);
+  if (!fs.existsSync(configPath)) throw Error(`Run setup first; missing ${configPath}. Setup: node "${path.join(root, 'scripts', 'setup.mjs')}" <minecraftRoot> <resolved Fabric 26.3 or 26.4 profile> <serverDir> <javaHome>`);
   return JSON.parse(fs.readFileSync(configPath, 'utf8'));
+}
+/** Minecraft versions the bridge mod is built for, with the source directory of each version's compatibility layer. */
+export const supportedVersions = {'26.3':'v26_3','26.4':'v26_4'};
+export const bridgeJar = mc => path.join(root, 'dist', `minecraft-dev-bridge-${mc}.jar`);
+/** The Minecraft version of a resolved launcher profile: PCL records it as clientVersion; minecraftVersion in the configuration overrides. */
+export function minecraftVersion(profile, c = {}) {
+  const mc = c.minecraftVersion ?? profile.clientVersion;
+  if (!mc) throw Error(`Cannot tell which Minecraft version the profile "${profile.id}" is; add "minecraftVersion" (for example "26.4") to the configuration`);
+  if (!supportedVersions[mc]) throw Error(`Minecraft ${mc} is not supported; supported versions: ${Object.keys(supportedVersions).join(', ')}`);
+  return mc;
 }
 export function libraries(c) {
   const dir = path.join(c.minecraftRoot, 'versions', c.version);
