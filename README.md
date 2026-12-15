@@ -21,7 +21,8 @@
 - 后台连续帧采集，保存无损 PNG、逐帧时间/游戏状态、漏采统计，以及可播放和逐帧检查的离线页面。
 - 场景串行执行、状态断言、失败清理和 JSON 验证记录。
 - 服务端插件 JAR 暂存到 `plugins/update`，SHA-256 与旧暂存文件备份。
-- 35 个 MCP 工具、一个 `minecraft-validation` 技能，无 npm 第三方依赖。
+- 各服务独立保存文件，统一统计容量、预留空间和预览清理。历史画面和验证证据受保护。
+- 39 个 MCP 工具、一个 `minecraft-validation` 技能，无 npm 第三方依赖。
 
 ## 使用
 
@@ -61,6 +62,54 @@ node scripts/cli.mjs mc_shutdown
 ```
 
 传给 `mc_run_scenario` 或保存为 JSON 后通过 CLI 调用。报告位于 runtime/reports，截图位于 runtime/client/screenshots。场景中的等待（固定的 `waitMs` 加上 `mc_wait` 的超时）累计至多 45 秒，长测试分段进行。断言除 `equals`、`min`、`max` 外还支持 `contains`（包含）和 `matches`（正则）。
+
+## 存储管理
+
+服务继续写入自己的 `runtimeDir`。同一项目的所有服务、玩家、运行目录和磁盘共享 **30 GiB**，包含已登记文件和未结算预留。服务只用于查询明细和限定清理范围。管理器在 `~/.minecraft-dev-bridge/storage/` 共享索引、策略、预留和清理记录。可用 `MCBRIDGE_STORAGE_DIR` 隔离测试索引。日常移动、交互和状态读取不访问存储索引。
+
+### 指定项目
+
+- 同一项目的配置可填写相同的 `"projectId": "Sample"`，也可以把 `Sample` 作为 `setup.mjs` 的第五个参数。独立的 `serviceId` 和 `runtimeDir` 保持不变。跨仓库、临时目录和 CI 推荐显式指定。
+- 新服务会复用已有绑定。没有绑定时，先匹配本机策略中的 `projectRoots`，再从运行目录、服务端目录或配置文件所在位置寻找 Git 仓库。同一仓库的工作树共用一个项目。未识别的服务先共享 `unassigned` 额度。
+- 初次升级时本机索引在事务内升级到版本 2。已有索引中的记录、保留标记和预留继续计入所属项目。升级前备份索引，所有共用该索引的宿主都要加载新版插件。超额只限制新增写入，历史文件留在原处。
+- 如需重分组，先查 `mc_storage_status`，再用 `node scripts/storage-cli.mjs assign-project Sample serviceA serviceB` 一次调整指定服务及其全部目录的归属。把配置中已填写的 `projectId` 同步为新值。该命令只调整登记信息。
+
+### 查询与接入历史目录
+
+```powershell
+node scripts/cli.mjs mc_storage_status
+node scripts/storage-cli.mjs discover 'D:\projects'
+node scripts/storage-cli.mjs observe 'D:\projects\sample\runtime'
+node scripts/storage-cli.mjs register 'D:\projects\sample\bridge-config.json'
+```
+
+查询不要求配置游戏或启动客户端。首次使用时若没有登记记录，清单为空。后三条是独立操作，示例路径按实际情况替换。指定父目录的 `discover` 只发现旧环境，`observe` 把选定的运行目录加入只读盘点，`register` 按指定配置登记服务。旧版采集不会被转为临时结果。
+
+- `mc_storage_status` 默认查询索引。传 `{"refresh":true}` 按需清点文件，返回 `inventory` 及各目录统计。清点大型目录需要时间。 `totals` 统计受管新增结果，`inventory` 包括运行目录中的历史文件和其他实际文件，二者有重叠。 `expiredBytes` 仍需校验客户端与文件状态，实际可回收量以计划为准。
+- 用 `{"projectId":"Sample"}` 查询项目，或按 `serviceId`、`rootId`、`environment`、`volume` 筛选目录，用 `player`、`runId`、`kind` 筛选受管结果。传 `{"details":true,"limit":50,"offset":0}` 分页。`projects` 提供项目上限与余额，明细筛选不会放宽额度。余额为负值表示超额。
+- `node scripts/storage-cli.mjs summary` 输出不含路径的本机受管用量摘要。`node scripts/storage-cli.mjs merge a.json b.json` 汇总用户已保存的摘要。同节点只取最新一份，超过 24 小时或不完整的摘要单列。共享磁盘应由一台设备负责，跨设备额度独立执行。
+
+### 临时画面与清理
+
+`mc_screenshot` 和 `mc_capture_start` 默认使用 `retention: "keep"`。仅对可丢弃的调试结果显式传 `{"retention":"temp"}`。场景内禁止临时采集。截图用返回的 `captureId`，连续帧用 `id`，等待采集完成后调用 `mc_capture_retain`。多人操作传相同的 `player`。
+
+| 操作 | 参数示例 | 效果 |
+| --- | --- | --- |
+| `mc_capture_retain` | `{"id":"<采集 ID>","action":"keep"}` | 保护批次，适合长期报告引用 |
+| `mc_capture_retain` | `{"id":"<采集 ID>","action":"release"}` | 提前释放临时结果，默认缓冲 15 分钟，不能撤销保护 |
+| `mc_storage_plan` | `{"projectId":"Sample","category":"temporary"}` | 仅预览该项目已到期、已退出客户端的可清理批次，可加 `serviceId` 缩小范围 |
+| `mc_storage_plan` | `{"rootId":"<目录 ID>","category":"rebuildable"}` | 预览可重建的原生库、已处理模组和下载缓存，清理后可能需要重新下载 |
+| `mc_storage_clean` | `{"planId":"<计划 ID>"}` | 确认计划内容后执行永久删除，变化或被保护的项跳过，计划一次有效 |
+
+默认只预览。未释放的临时批次默认保留 24 小时。计划默认有效 10 分钟，支持 `targetBytes` 和 `limit`。清理工具不能从场景调用。命令行可以将参数存成 JSON 后运行 `node scripts/cli.mjs mc_storage_plan '@plan.json'`。
+
+### 调整额度
+
+内置上限为每用户每台机器 100 GiB、每卷 80 GiB、每项目 30 GiB，磁盘保留 1 GiB。达到任一上限的 80% 或磁盘剩余低于 5 GiB 时预警。新截图和录像按批预留，空间不足时拒绝新请求，已完成的文件继续保留。
+
+如需自定义，把[策略示例](docs/storage-policy.example.json)按需保存到 `mc_storage_status` 返回的 `policyPath`。旧的 `limits.serviceMiB` 兼容读取为 `limits.projectMiB`，两者同时存在时优先使用后者。示例额外将包含 `environment: "ci"` 的整个项目限制到 2 GiB。若多个独立仓库属于同一项目，可在本机策略顶层加入 `"projectRoots": {"Sample": ["D:/work/sample", "C:/build/sample"]}`，用于新登记和首次升级时识别项目。
+
+如需自动回收，在策略中设置 `"cleanupMode":"auto"` 和 `"automaticCleanup":{"trustedProviders":["capture"]}`。仅检查当前运行目录中已退出客户端明确标为临时的批次。原始资源、存档、报告、备份和历史截图均不自动清理。详见[管理规则与范围](docs/storage-management.md)。
 
 ## 发送聊天消息
 
@@ -212,7 +261,7 @@ node scripts/cli.mjs mc_shutdown
 
 ### 前置要求
 
-- Windows、Node.js 22+、JDK 25、可用的显卡和图形会话。
+- Windows、Node.js 22.13+（内置 `node:sqlite`）、JDK 25、可用的显卡和图形会话。
 - 已安装且依赖完整的 Fabric 启动配置，Minecraft **26.3**（Fabric Loader ≥0.19.5）或 **26.4**（Fabric Loader ≥0.20.1）。启动器 `versions/<名称>/<名称>.json` 必须是已解析的完整配置，不支持 `inheritsFrom`；PCL 安装的版本即是如此。Minecraft 版本取自该文件的 `clientVersion`（PCL 会写入），其他启动器可在配置里加 `"minecraftVersion": "26.4"`。
 - 本机测试服：`server.properties` 中 `online-mode=false`；需要 `mc_server_command` 时还要开启 `enable-rcon` 并设置 `rcon.password`。
 
@@ -244,7 +293,7 @@ codex plugin add minecraft-dev-bridge@minecraft-dev-bridge
 node scripts/setup.mjs 'D:\Minecraft\.minecraft' '26.4-Fabric 0.20.1' 'D:\test-server' 'C:\Program Files\Java\jdk-25'
 ```
 
-setup 不覆盖现有配置。换版本时把配置里的 `version` 改成另一个启动配置的名称，并让 `serverDir` 指向同版本的测试服。默认测试角色为 `CodexProbe`，独立游戏目录为 `%USERPROFILE%\.minecraft-dev-bridge\runtime\client`；需要时直接编辑配置文件。启动时只借用该 Fabric 配置的游戏和依赖，**不加载其中的其他模组**，原游戏目录不受影响。
+setup 不覆盖现有配置。新建配置在配置文件旁生成独立的 `runtime-<UUID>` 目录，并写入 `runtimeDir`。旧配置继续使用原路径。默认测试角色为 `CodexProbe`。换版本时更新 `version`，不同测试服使用各自的配置和运行目录。启动时只借用 Fabric 配置的游戏和依赖，原游戏目录不受影响。
 
 ## 从源码构建与本地开发
 
@@ -259,7 +308,7 @@ node --test tests/*.test.mjs
 
 ### 实机测试
 
-`tests/live` 是一套在真实客户端和服务端上跑的检查（共 109 项），每项都以服务端实际触发的事件为准：
+`tests/live` 在真实客户端和服务端检查操作、菜单、连接、存储和多人行为。存储检查可单独在下方运行命令末尾加 `storage`。
 
 ```powershell
 node tests/live/setup-server.mjs 26.4 '26.4-Fabric 0.20.1'

@@ -104,7 +104,7 @@ export async function launch(c) {
   const child=spawn(path.join(c.javaHome,'bin','javaw.exe'),args,{cwd:gameDir,detached:true,windowsHide:true,stdio:['ignore',log,log]});
   try {await new Promise((resolve,reject)=>{child.once('spawn',resolve);child.once('error',reject);});}finally{fs.closeSync(log);}
   child.unref();
-  const state={pid:child.pid,username,minecraftVersion:mc,port:c.clientPort,startedAt:new Date().toISOString(),gameDir};
+  const state={pid:child.pid,runId:crypto.randomUUID(),username,minecraftVersion:mc,port:c.clientPort,startedAt:new Date().toISOString(),gameDir};
   fs.writeFileSync(statePath,JSON.stringify(state,null,2));
   return {...state,player:username,message:`Starting hidden client; wait for mc_status${c.player?` with player "${username}"`:''} to report connected=true and inspect mc_logs if it does not.`};
 }

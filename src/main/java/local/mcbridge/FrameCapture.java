@@ -18,7 +18,8 @@ public final class FrameCapture {
     private static Session active;
     private static Path base;
     private static final class Session {
-        final String id=UUID.randomUUID().toString(), createdAt=Instant.now().toString();
+        final String id, runId, retention, createdAt=Instant.now().toString();
+        final long minFreeBytes;
         final CapturePlan plan;
         final Path dir;
         final CompletableFuture<JsonObject> single;
@@ -29,11 +30,19 @@ public final class FrameCapture {
         int stable,restoreStable,nextSlot,inFlight,skipped,busySkipped,failures;
         String state="preparing",endState="completed",reason="duration reached",error;
         boolean samplingDone,restoring;
-        Session(CapturePlan plan, CompletableFuture<JsonObject> single, Minecraft mc) throws Exception {
+        Session(CapturePlan plan, CompletableFuture<JsonObject> single, Minecraft mc, JsonObject args) throws Exception {
+            id=args.has("storageId")?args.get("storageId").getAsString():UUID.randomUUID().toString();
+            runId=args.has("runId")?args.get("runId").getAsString():UUID.randomUUID().toString();
+            checkId(id);checkId(runId);
+            retention=args.has("retention")?args.get("retention").getAsString():"keep";
+            if(!Set.of("keep","temp").contains(retention))throw new IllegalArgumentException("Invalid retention");
+            minFreeBytes=args.has("minFreeBytes")?args.get("minFreeBytes").getAsLong():0;
+            if(minFreeBytes<0)throw new IllegalArgumentException("Invalid disk reserve");
             this.plan=plan;this.single=single;dir=base.resolve(id);
             originalWidth=mc.getWindow().getWidth();originalHeight=mc.getWindow().getHeight();
             originalFps=mc.options.framerateLimit().get();
-            Files.createDirectories(dir);
+            Files.createDirectories(base);
+            Files.createDirectory(dir);
         }
     }
     public static void init(Path gameDir) {base=gameDir.resolve("screenshots").resolve("captures");}
@@ -42,7 +51,7 @@ public final class FrameCapture {
         if(active!=null)throw new IllegalStateException("A capture is active; wait for completion or stop it first");
         CapturePlan plan=CapturePlan.of(value(args,"width",1920),value(args,"height",1080),value(args,"fps",10),value(args,"durationMs",2000),single!=null);
         Minecraft mc=Minecraft.getInstance();
-        Session s=new Session(plan,single,mc);active=s;
+        Session s=new Session(plan,single,mc,args);active=s;
         try {
             persist(s);
             // Temporarily allow enough render opportunities; actual rates remain measured.
@@ -120,7 +129,7 @@ public final class FrameCapture {
                         Throwable error=null;
                         try(image){
                             if(image.format()!=com.mojang.blaze3d.platform.NativeImage.Format.RGBA)throw new IllegalStateException("Expected RGBA screenshot");
-                            FastPng.write(image.getPixelBytes(),image.getWidth(),image.getHeight(),file);
+                            FastPng.write(image.getPixelBytes(),image.getWidth(),image.getHeight(),file,s.minFreeBytes);
                         }catch(Throwable e){error=e;}
                         Throwable result=error;
                         COMPLETIONS.add(()->{
@@ -165,6 +174,10 @@ public final class FrameCapture {
         double rate=0;
         if(ordered.size()>1){double span=ordered.getLast().get("elapsedMs").getAsDouble()-ordered.getFirst().get("elapsedMs").getAsDouble();if(span>0)rate=(ordered.size()-1)*1000/span;}
         JsonObject result=obj("ok",true,"id",s.id,"state",s.state,"terminal",Set.of("completed","stopped","failed","interrupted").contains(s.state),"directory",s.dir.toString(),"manifestPath",s.dir.resolve("manifest.json").toString(),"createdAt",s.createdAt,"updatedAt",Instant.now().toString(),"width",s.plan.width(),"height",s.plan.height(),"requestedFps",s.plan.fps(),"durationMs",s.plan.durationMs(),"requestedFrames",s.plan.count(),"savedFrames",ordered.size(),"inFlight",s.inFlight,"missedRenderSlots",s.skipped,"backpressureDrops",s.busySkipped,"writeFailures",s.failures,"unattemptedFrames",s.plan.count()-s.nextSlot,"observedFps",rate,"reason",s.reason,"error",s.error,"originalWidth",s.originalWidth,"originalHeight",s.originalHeight,"originalFps",s.originalFps);
+        result.addProperty("storageVersion",1);
+        result.addProperty("runId",s.runId);
+        result.addProperty("kind",s.single==null?"capture":"screenshot");
+        result.addProperty("retention",s.retention);
         result.add("frames",JSON.toJsonTree(ordered));return result;
     }
     private static void persist(Session s) throws Exception {

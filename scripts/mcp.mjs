@@ -1,4 +1,6 @@
 import readline from 'node:readline';
+import { readFileSync } from 'node:fs';
+const {version}=JSON.parse(readFileSync(new URL('../package.json',import.meta.url),'utf8'));
 import { definitions, content, cancelScenarios } from './tools.mjs';
 const input=readline.createInterface({input:process.stdin,crlfDelay:Infinity});
 const send=obj=>process.stdout.write(JSON.stringify({jsonrpc:'2.0',...obj})+'\n');
@@ -13,7 +15,7 @@ input.on('line',line=>{
   if(req.jsonrpc!=='2.0'||typeof req.method!=='string'){send({id:req.id??null,error:{code:-32600,message:'Invalid request'}});return;}
   if(req.method==='initialize') {
     const versions=['2025-06-18','2025-03-26','2024-11-05'];
-    send({id:req.id,result:{protocolVersion:versions.includes(req.params?.protocolVersion)?req.params.protocolVersion:'2025-06-18',capabilities:{tools:{listChanged:false}},serverInfo:{name:'minecraft-dev-bridge',version:'0.2.0'}}});return;
+    send({id:req.id,result:{protocolVersion:versions.includes(req.params?.protocolVersion)?req.params.protocolVersion:'2025-06-18',capabilities:{tools:{listChanged:false}},serverInfo:{name:'minecraft-dev-bridge',version}}});return;
   }
   if(req.method==='ping'){send({id:req.id,result:{}});return;}
   if(req.method==='tools/list'){send({id:req.id,result:{tools:definitions}});return;}

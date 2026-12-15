@@ -4,7 +4,7 @@ import os from 'node:os';
 import { root } from './paths.mjs';
 const target=path.join(os.homedir(),'plugins','minecraft-dev-bridge');
 fs.mkdirSync(target,{recursive:true});
-for(const name of ['.codex-plugin','dist','scripts','skills','src','tests','package.json','README.md']) {
+for(const name of ['.codex-plugin','dist','scripts','skills','src','tests','docs','package.json','README.md']) {
   const from=path.join(root,name),to=path.join(target,name);
   if(path.resolve(from)!==path.resolve(to))fs.cpSync(from,to,{recursive:true});
 }

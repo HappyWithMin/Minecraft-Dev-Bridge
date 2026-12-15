@@ -27,7 +27,11 @@ export async function captureStatus(c,id) {
   let report=fs.existsSync(file)?JSON.parse(fs.readFileSync(file,'utf8')):null;
   if(!report?.terminal)report=await rpc(c,'capture_status',{id});
   if(report.id!==id)throw Error('Capture manifest id mismatch');
-  if(report.terminal){const viewer=path.join(dir,'index.html');fs.writeFileSync(viewer,gallery(report));return {...report,viewerPath:viewer};}
+  if(report.terminal){
+    const viewer=path.join(dir,'index.html');
+    if(!fs.existsSync(viewer))try{fs.writeFileSync(viewer,gallery(report),{flag:'wx'});}catch(e){if(e.code!=='EEXIST')throw e;}
+    return {...report,viewerPath:viewer};
+  }
   return report;
 }
 export async function captureFrame(c,{id,index}) {

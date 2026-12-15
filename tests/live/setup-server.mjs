@@ -1,7 +1,7 @@
 // Prepares a throwaway local Paper test server for the live suite and a bridge configuration that uses it.
 // Usage: node tests/live/setup-server.mjs <minecraft version> "<Fabric launcher profile>" [directory]
-// Defaults to %USERPROFILE%\.minecraft-dev-bridge\selftest\paper-<version>. Nothing outside that directory is changed:
-// the configuration is written next to the server and selected with MCBRIDGE_CONFIG, never over the main one.
+// Defaults to %USERPROFILE%\.minecraft-dev-bridge\selftest\paper-<version>. Storage is indexed
+// with other services. The separate game configuration is selected with MCBRIDGE_CONFIG.
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -9,6 +9,7 @@ import crypto from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { config, libraries, minecraftVersion } from '../../scripts/paths.mjs';
+import {register,replaceProtected} from '../../scripts/storage.mjs';
 
 const here=path.dirname(fileURLToPath(import.meta.url));
 const [version,profileName,dirArg]=process.argv.slice(2);
@@ -19,6 +20,8 @@ const clientVersion=minecraftVersion(libraries({...main,version:profileName}).pr
 if(clientVersion!==version)throw Error(`Profile "${profileName}" is Minecraft ${clientVersion}, not ${version}`);
 const dir=path.resolve(dirArg??path.join(os.homedir(),'.minecraft-dev-bridge','selftest',`paper-${version}`));
 fs.mkdirSync(path.join(dir,'plugins'),{recursive:true});
+const storageConfig={serverDir:dir,runtimeDir:path.join(dir,'runtime'),username:'BridgeProbe',environment:'selftest'};
+const {service:serviceId,project:projectId}=register(storageConfig);
 const java=exe=>path.join(main.javaHome,'bin',exe+'.exe');
 const run=(exe,args,cwd=dir)=>{const r=spawnSync(java(exe),args,{cwd,encoding:'utf8',windowsHide:true});if(r.status!==0)throw Error(`${exe} failed:\n${(r.stderr||r.stdout).slice(-3000)}`);return r.stdout;};
 
@@ -31,7 +34,7 @@ const have=fs.existsSync(jar)?crypto.createHash('sha256').update(fs.readFileSync
 if(have!==download.checksums.sha256) {
   const data=Buffer.from(await (await fetch(download.url)).arrayBuffer());
   if(crypto.createHash('sha256').update(data).digest('hex')!==download.checksums.sha256)throw Error('Paper download failed its SHA-256 check');
-  fs.writeFileSync(jar,data);
+  replaceProtected(storageConfig,jar,'dependency',data);
 }
 console.log(`Paper ${version} build ${latest.id} (${latest.channel})`);
 
@@ -58,6 +61,6 @@ try {
 
 // 4. A configuration of its own: same game installation, this server, separate client runtime and test identity.
 const configFile=path.join(dir,'bridge-config.json');
-fs.writeFileSync(configFile,JSON.stringify({minecraftRoot:main.minecraftRoot,version:profileName,serverDir:dir,javaHome:main.javaHome,
-  runtimeDir:path.join(dir,'runtime'),clientPort:ports[2],serverHost:'127.0.0.1',serverPort:ports[0],username:'BridgeProbe'},null,2));
+fs.writeFileSync(configFile,JSON.stringify({...storageConfig,serviceId,projectId,minecraftRoot:main.minecraftRoot,version:profileName,javaHome:main.javaHome,
+  clientPort:ports[2],serverHost:'127.0.0.1',serverPort:ports[0]},null,2));
 console.log(`Server ready in ${dir}\nRun the suite with: node tests/live/run.mjs "${configFile}"`);

@@ -10,6 +10,14 @@ import { packet, PacketDecoder, rcon } from '../scripts/rcon.mjs';
 import { definitions, validate, checkAssertion, execute, PLAYER_TOOLS } from '../scripts/tools.mjs';
 import { playerConfig, listPlayers } from '../scripts/client.mjs';
 
+const isolated=fs.mkdtempSync(path.join(os.tmpdir(),'mcbridge-protocol-storage-'));
+process.env.MCBRIDGE_STORAGE_DIR=isolated;
+test.after(()=>{
+  assert.equal(path.dirname(isolated),os.tmpdir());
+  assert.ok(path.basename(isolated).startsWith('mcbridge-protocol-storage-'));
+  fs.rmSync(isolated,{recursive:true,force:true});
+});
+
 test('RCON decoder tolerates arbitrary TCP fragmentation and combined responses',()=>{
   const bytes=Buffer.concat([packet(2,0,'多字节中文'),packet(2,0,'second'),packet(3,0,'')]);
   for(let split=1;split<bytes.length;split++) {

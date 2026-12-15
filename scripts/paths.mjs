@@ -7,7 +7,7 @@ export const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '
 export const configPath = process.env.MCBRIDGE_CONFIG || path.join(os.homedir(), '.minecraft-dev-bridge', 'config.json');
 export function config() {
   if (!fs.existsSync(configPath)) throw Error(`Run setup first; missing ${configPath}. Setup: node "${path.join(root, 'scripts', 'setup.mjs')}" <minecraftRoot> <resolved Fabric 26.3 or 26.4 profile> <serverDir> <javaHome>`);
-  return JSON.parse(fs.readFileSync(configPath, 'utf8'));
+  return {...JSON.parse(fs.readFileSync(configPath, 'utf8')),configDir:path.dirname(path.resolve(configPath))};
 }
 /** Minecraft versions the bridge mod is built for, with the source directory of each version's compatibility layer. */
 export const supportedVersions = {'26.3':'v26_3','26.4':'v26_4'};

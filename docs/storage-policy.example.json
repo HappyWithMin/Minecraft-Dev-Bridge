@@ -1,0 +1,33 @@
+{
+  "version": 1,
+  "cleanupMode": "preview",
+  "limits": {
+    "accountMiB": 102400,
+    "volumeMiB": 81920,
+    "projectMiB": 30720,
+    "minFreeMiB": 1024,
+    "warnFreeMiB": 5120,
+    "warnAtPercent": 80
+  },
+  "retention": {
+    "default": "keep",
+    "temporaryHours": 24,
+    "releaseGraceMinutes": 15,
+    "planMinutes": 10
+  },
+  "automaticCleanup": {
+    "scope": "sameService",
+    "allowedClasses": ["temporary"],
+    "trustedProviders": []
+  },
+  "rules": [
+    {
+      "match": {
+        "environment": "ci"
+      },
+      "limits": {
+        "projectMiB": 2048
+      }
+    }
+  ]
+}

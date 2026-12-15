@@ -8,6 +8,9 @@ import java.util.zip.*;
 /** Lossless RGBA PNG with a cheap Sub filter and fast deflate, without global STB settings. */
 public final class FastPng {
     public static void write(ByteBuffer pixels,int width,int height,Path file) throws IOException {
+        write(pixels,width,height,file,0);
+    }
+    public static void write(ByteBuffer pixels,int width,int height,Path file,long minFreeBytes) throws IOException {
         int stride=Math.multiplyExact(width,4);
         ByteBuffer rgba=pixels.duplicate();
         if(width<=0||height<=0||rgba.remaining()!=(long)stride*height)throw new IllegalArgumentException("RGBA buffer size mismatch");
@@ -21,7 +24,10 @@ public final class FastPng {
                 zip.write(filtered);
             }
         } finally {deflater.end();}
-        try(DataOutputStream out=new DataOutputStream(new BufferedOutputStream(Files.newOutputStream(file)))) {
+        // This runs on the PNG writer, never on the render thread. Leave room for the manifest.
+        if(Files.getFileStore(file.toAbsolutePath().getParent()).getUsableSpace()-compressed.size()-1048576L<minFreeBytes)
+            throw new IOException("LOW_DISK_SPACE");
+        try(DataOutputStream out=new DataOutputStream(new BufferedOutputStream(Files.newOutputStream(file,StandardOpenOption.CREATE_NEW)))) {
             out.writeLong(0x89504e470d0a1a0aL);
             ByteArrayOutputStream header=new ByteArrayOutputStream();
             DataOutputStream h=new DataOutputStream(header);h.writeInt(width);h.writeInt(height);h.write(new byte[]{8,6,0,0,0});

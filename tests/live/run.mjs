@@ -1,7 +1,7 @@
 // Live suite: starts the throwaway server from setup-server.mjs (unless it is already running), launches the hidden
 // test client, runs every check against the events the server fires, then shuts the clients and the server down.
 // Usage: node tests/live/run.mjs <bridge-config.json written by setup-server.mjs> [suite ...]
-// Suites: actions, screens, session, multiplayer (default: all, in that order).
+// Suites: actions, screens, session, storage, multiplayer (the last closes all clients).
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
@@ -29,7 +29,7 @@ try {
   const s=await h.ready();
   console.log(`Minecraft ${s.version} test client connected to ${c.serverDir}\n`);
   h.check('the client starts hidden, unfocused and without a grabbed mouse',s.hidden===true&&s.focused===false&&s.mouseGrabbed===false,JSON.stringify({hidden:s.hidden,focused:s.focused,mouseGrabbed:s.mouseGrabbed}));
-  for(const name of ['actions','screens','session','multiplayer']) {
+  for(const name of ['actions','screens','session','storage','multiplayer']) {
     if(only.length&&!only.includes(name))continue;
     console.log(`== ${name}`);
     await (await import(`./${name}.mjs`)).default();
