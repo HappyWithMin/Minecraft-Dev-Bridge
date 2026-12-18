@@ -8,6 +8,7 @@ import {labHome,labInstance,projectKey} from './testlab.mjs';
 import {readJson} from './local-path.mjs';
 import {compactPacks,duplicatePacks,restorePacks,stat,regular,plainDir,digest} from './pack-cache.mjs';
 import {properties} from './client.mjs';
+import {admitShared} from './storage/shared.mjs';
 
 const sum=rows=>rows.reduce((n,row)=>n+row.size,0);
 const mib=n=>Math.round(n/104857.6)/10;
@@ -137,6 +138,7 @@ export async function inspectStorage({home=labHome(),project,apply=false,links=f
         if(links&&action){
           const checked=planLink(home,server,hashes);
           if(!checked||checked.kind!==action.kind||checked.source!==action.source)throw Error('JAR changed during scan');
+          admitShared(home,checked.source);
           applyLink(checked);row.link.updated=true;saved+=checked.size;
         }
         if(packs&&found.length){

@@ -120,7 +120,9 @@ export async function waitForLog(file,options,cancelled=()=>false) {
 // Never record arguments, chat, command output, tokens or arbitrary error text.
 const MAX_BYTES=512*1024;
 function journalPaths(c,create) {
-  if(!c?.projectRoot||!c.runtimeDir)return null;
+  if(!c?.runtimeDir||!path.isAbsolute(c.runtimeDir))return null;
+  const dir=fs.lstatSync(c.runtimeDir,{throwIfNoEntry:false});
+  if(!dir?.isDirectory()||dir.isSymbolicLink())return null;
   const files=['activity.jsonl','activity.previous.jsonl'].map(name=>path.join(c.runtimeDir,name));
   for(const file of files) {
     const stat=fs.lstatSync(file,{throwIfNoEntry:false});

@@ -1,15 +1,20 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import {pathToFileURL} from 'node:url';
+import {admin} from './storage/admin.mjs';
+export {admin,discover,merge} from './storage/admin.mjs';
+export {accountSummary as snapshot} from './storage/catalog.mjs';
 import {labHome,labInstance,projectKey} from './testlab.mjs';
 import {readJson} from './local-path.mjs';
-import {layout,assertDir,stat,regular,defaults} from './storage/db.mjs';
-import {refresh,overall} from './storage/catalog.mjs';
+import {layout,assertDir,stat,regular,storageHome} from './storage/db.mjs';
+import {refresh,overall,accountSummary} from './storage/catalog.mjs';
+import {syncShared} from './storage/shared.mjs';
 import {planCleanup,executeCleanup} from './storage/cleanup.mjs';
 import {reconcile} from './storage/ledger.mjs';
 
 function main(argv){
   const [action,...args]=argv;
-  if(!['init','sync','summary','prune'].includes(action))throw Error('Expected init, sync, summary or prune');
+  if(!['init','sync','summary','prune'].includes(action))return console.log(JSON.stringify(admin(argv)));
   let project=null,days=0,apply=false,detail=false;
   for(let i=0;i<args.length;i++){
     if(args[i]==='--project'&&args[i+1])project=projectKey(path.resolve(args[++i]));
@@ -19,17 +24,22 @@ function main(argv){
     else throw Error('Unknown storage option: '+args[i]);
   }
   if(!Number.isFinite(days)||days<0)throw Error('Invalid retention days');
-  const home=labHome();if(!home)throw Error('Shared lab not configured');
-  assertDir(home);assertDir(path.join(home,'instances'));assertDir(path.join(home,'evidence'));
-  if(!regular(path.join(home,'lab.json'))||readJson(path.join(home,'lab.json')).schema!==1)throw Error('Invalid lab');
-  const storage=path.join(home,'storage');
+  const home=labHome(),storage=storageHome();
   if(action==='init'){
     assertDir(storage,true);
     const file=path.join(storage,'policy.json');
-    if(!stat(file))fs.writeFileSync(file,JSON.stringify({...defaults,cleanupMode:'auto'},null,2)+'\n',{flag:'wx'});
+    if(!stat(file))fs.writeFileSync(file,'{"version":1}\n',{flag:'wx'});
   }
+  if(!project&&(action==='summary'||!home&&action==='init')){
+    console.log(JSON.stringify({action,...accountSummary(detail)}));
+    return;
+  }
+  if(!home)throw Error('Shared lab not configured');
+  assertDir(home);assertDir(path.join(home,'instances'));assertDir(path.join(home,'evidence'));
+  if(!regular(path.join(home,'lab.json'))||readJson(path.join(home,'lab.json')).schema!==1)throw Error('Invalid lab');
   const result={action,services:0,skipped:0,files:0,rehashed:0,expired:0,removed:0,bytes:0};
   const rows=[];
+  if(action==='init'||action==='sync')result.sharedFiles=syncShared(home);
   let first;
   for(const d of fs.readdirSync(path.join(home,'instances'),{withFileTypes:true})){
     if(!d.isDirectory())continue;
@@ -76,4 +86,5 @@ function main(argv){
   if(result.errors?.length)process.exitCode=1;
   console.log(JSON.stringify(result));
 }
+if(process.argv[1]&&import.meta.url===pathToFileURL(process.argv[1]).href)
 try{main(process.argv.slice(2));}catch(e){console.error(e.message);process.exitCode=1;}

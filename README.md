@@ -58,7 +58,7 @@
 
 证据命名：截图 `captures/<yyyyMMdd-HHmmss>-shot-<label>-<短id>/frame-0000.png`，连续帧 `captures/<时间>-clip-<label>-<短id>/`，
 场景报告 `reports/<时间>-scenario-<name>-<短id>.json`。`mc_screenshot`、`mc_capture_start` 可传 `label`（字母数字 `-_`，≤40）。
-每次 `mc_launch` 前检查已识别的资源包缓存。默认最多 12 份，项目预算 512 MiB，已有绑定的 `packCache: {maxFiles, maxBytes}` 可覆盖。
+独立模式和共享实验室共用用户级账本，原有文件位置保持不变。默认全局 100 GiB、每盘 80 GiB、每项目 30 GiB。通过校验的共享运行文件单独限 20 GiB，同时占用全局和磁盘配额。用 `node scripts/storage-cli.mjs summary` 查看合计。启动时默认保留下载缓存，清理选项见[存储管理](docs/存续管理.md)。
 
 共享实例就绪后，在仓库根目录绑定并检查项目。省略 `--version` 时自动选择匹配的 Fabric 启动配置。
 
@@ -67,7 +67,7 @@ node scripts/project.mjs prepare "<项目绝对路径>"
 node scripts/project.mjs show "<项目绝对路径>"
 ```
 
-重复 `prepare` 复用项目端口、身份与游戏目录。自动绑定会随迁移目标更新。显式固定用 `--version <Fabric 配置名>`，解除固定用 `--version auto`。单次旧版回归可以给 `mc_launch` 传 `game`。
+重复 `prepare` 复用项目端口、身份与游戏目录。自动绑定会随迁移目标更新。显式固定用 `--version <Fabric 配置名>`，解除固定用 `--version auto`。单次旧版回归可以给 `mc_launch` 传 `game`。旧独立配置默认保留已有 Fabric 版本，若要跟随迁移目标，可设 `profilePinned:false`。
 
 使用项目绑定时，每次调用都传入 `project`，场景仅在最外层传一次。启用共享测试环境后，缺少目标项目会返回 `PROJECT_REQUIRED`。执行 `validateOnly` 离线预检无需绑定。切换世界类型或清理实例前，请先确认已有世界是否需要保留。
 
@@ -83,7 +83,7 @@ node scripts/project.mjs show "<项目绝对路径>"
 
 MCP 名称可能带插件前缀。最常用的是 `mc_launch`、`mc_status`、`mc_server_command`、`mc_key`、`mc_mouse`、`mc_text`、`mc_input`、`mc_screenshot`、`mc_run_scenario`、`mc_shutdown`。截图也能通过 `view_image` 打开返回的本地路径。
 
-只需连接与界面状态时用 `mc_status {"brief":true}`。可用 `fields` 限定要读的字段，`compact:true` 跳过空槽。场景默认返回摘要，完整记录保存在 `reportPath`。
+只需连接与界面状态时用 `mc_status {"brief":true}`。可用 `fields` 限定要读的字段，`compact:true` 跳过空槽。场景可指定 `detail:"full"` 或 `detail:"summary"`，完整记录保存在 `reportPath`。带 `projectId` 且没有 `projectRoot` 的独立配置默认返回完整记录，其余默认返回摘要。
 
 在 Bridge 安装目录运行 CLI 时，先把参数和项目路径写入 UTF-8 JSON 文件。以下为单次右 Shift 的调用，项目需已绑定且客户端已启动。
 

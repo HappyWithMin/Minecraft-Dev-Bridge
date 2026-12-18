@@ -1,3 +1,4 @@
+import {isolateStorage} from './isolate-storage.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -19,6 +20,7 @@ import {removeTree} from '../scripts/copy-tree.mjs';
 
 function fixture(t){
   const runtimeDir=fs.mkdtempSync(path.join(os.tmpdir(),'bridge-routing-'));
+  isolateStorage(t,runtimeDir);
   t.after(()=>{assert.equal(path.dirname(runtimeDir),os.tmpdir());removeTree(runtimeDir);});
   return {runtimeDir,username:'Primary',serverPort:25600,serverHost:'127.0.0.1',serverDir:runtimeDir};
 }
@@ -31,7 +33,7 @@ async function mock(t,base,name,cb){
       const data=JSON.parse(raw);
       const out=cb(data)??{ok:true,pid:process.pid,connected:true};
       if(!out.ok)res.statusCode=400;
-      res.end(JSON.stringify(out));
+      res.end(JSON.stringify({bridgeProtocol:2,...out}));
     });
   });
   const port=await listen(server);
@@ -124,7 +126,7 @@ test('scenario estimates include motion, feedback, logs and readiness waits',asy
     {tool:'mc_client_command',args:{command:'list',timeoutMs:10000}},
     {tool:'mc_logs',args:{target:'server',waitMs:60000}},
     {tool:'mc_server_command',args:{command:'list',waitReadyMs:10000}}])
-    await assert.rejects(validate(Array(40).fill(action)),/150000/);
+    assert.equal((await validate(Array(40).fill(action))).warning,'ESTIMATE_OVER_DEADLINE');
 });
 test('failed, interrupted, empty and pending clips cannot pass a scenario',()=>{
   const ok={state:'completed',terminal:true,savedFrames:1};
@@ -182,4 +184,13 @@ test('pre-launch settlement requires a matching stopped run for recent reservati
   const count=()=>store(ctx,db=>db.prepare('SELECT count(*) n FROM objects WHERE id=?').get(ticket.id).n);
   reconcile(ctx);assert.equal(count(),1);
   reconcile(ctx,{beforeLaunch:true});assert.equal(count(),0);
+});
+
+test('a legacy client can be inspected and stopped but receives no incompatible action',async t=>{
+  const c=fixture(t),calls=[];
+  await mock(t,c,c.username,d=>{calls.push(d.op);return {ok:true,pid:process.pid,bridgeProtocol:undefined};});
+  await assert.rejects(execute('mc_turn',{yaw:90,pitch:0,durationMs:50},c),e=>e.bridgeCode==='CLIENT_PROTOCOL');
+  assert.deepEqual(calls,['status']);
+  await execute('mc_stop',{},c);
+  assert.deepEqual(calls,['status','stop']);
 });

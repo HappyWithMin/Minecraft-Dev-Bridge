@@ -19,6 +19,8 @@ export function fabricInfo(profile) {
   return release.test(game ?? '') && loader ? {game, loader} : null;
 }
 
+export const pinnedProfile=c=>(c.profilePinned??(!c.projectRoot&&!!c.version))?c.version:undefined;
+
 export function chooseProfile(c, target = migrationTarget, pin) {
   const versions = path.join(c.minecraftRoot, 'versions');
   if (pin && (path.basename(pin) !== pin || ['.', '..'].includes(pin))) throw Error('Invalid Fabric profile');
@@ -110,8 +112,8 @@ export async function checkVersions(target=migrationTarget, c, read=get, project
   const result={checkedAt:new Date().toISOString(),target,...Object.fromEntries(entries)};
   try {
     c ??= config();
-    const local=chooseProfile(c,target,c.profilePinned ? c.version : undefined);
-    result.bridge={configuredProfile:c.version,profile:local.name,loader:local.loader,game:local.game,artifactCurrent:artifactReady(target),
+    const local=chooseProfile(c,target,pinnedProfile(c));
+    result.bridge={configuredProfile:c.version,profile:local.name,loader:local.loader,game:local.game,artifactCurrent:artifactReady(local.game),
       loaderUpdateAvailable:result.fabric.latestStableLoader ? numeric.compare(local.loader,result.fabric.latestStableLoader)<0 : null};
   } catch(e) { result.bridge={error:e.message}; }
   try {

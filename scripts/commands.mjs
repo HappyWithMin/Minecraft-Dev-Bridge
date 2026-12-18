@@ -22,12 +22,12 @@ export function commandIssue(value) {
 }
 export function checkOutput(output,{expect,allowError=false}={}) {
   const issue=commandIssue(output);
-  const preview=redact(output).slice(0,600);
+  const safe=redact(output),preview=safe.slice(0,600);
   if(issue&&!allowError)throw fault(issue,'Command rejected: '+preview,
-    '核对语法、权限或资源注册。测试预期拒绝时用 allowError 和 expect。',{output:preview});
+    '核对语法、权限或资源注册。测试预期拒绝时用 allowError 和 expect。',{output:safe});
   if(expect!==undefined&&!output.includes(expect))throw fault('COMMAND_EXPECTATION','Command output did not contain the expected text',
-    '核对回执语言与期望文本，未命中不代表命令未执行。',{output:preview});
-  return {output:redact(output),outcome:issue?'rejected':expect!==undefined?'matched':output.trim()?'response':'empty',...(issue?{issue}:{})};
+    '核对回执语言与期望文本，未命中不代表命令未执行。',{output:safe});
+  return {output:safe,outcome:issue?'rejected':expect!==undefined?'matched':output.trim()?'response':'empty',...(issue?{issue}:{})};
 }
 
 // Only messages after send, from the same client session. System feedback is not an RPC receipt.

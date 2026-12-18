@@ -29,3 +29,12 @@ test('a source outage remains unknown without discarding independent results',as
   assert.equal(report.paper.updateAvailable,null);
   assert.equal(report.fabric.latestStableLoader,undefined);
 });
+
+test('legacy standalone profiles stay pinned while automatic project bindings follow the target',async()=>{
+  const {pinnedProfile}=await import('../scripts/versions.mjs');
+  const config={version:'Known 26.3'};
+  assert.equal(pinnedProfile(config),config.version);
+  assert.equal(pinnedProfile({...config,profilePinned:false}),undefined);
+  assert.equal(pinnedProfile({...config,projectRoot:'project'}),undefined);
+  assert.equal(pinnedProfile({...config,projectRoot:'project',profilePinned:true}),config.version);
+});

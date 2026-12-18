@@ -37,6 +37,7 @@ if(meta.project!=='paper'||meta.mcVersion!==version||meta.jarName!=='paper-'+ver
 const jar=path.join(serverRoot,meta.jarName),repo=jar.slice(0,-4);
 if(!fs.existsSync(path.join(repo,'.ready'))||crypto.createHash('sha256').update(fs.readFileSync(jar)).digest('hex')!==meta.sha256)
   throw Error('Paper build is missing or stale');
+if(lab)(await import('../../scripts/storage/shared.mjs')).admitShared(lab,jar);
 let ports;
 for(let n=25690;n<=25699;n++){
   const options=[n,n+10000,n+20000];

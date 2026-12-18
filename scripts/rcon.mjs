@@ -1,3 +1,4 @@
+import {remaining} from './deadline.mjs';
 import net from 'node:net';
 import {fault} from './diagnostics.mjs';
 
@@ -26,12 +27,13 @@ export async function rcon(options,command) {
   const end=Date.now()+waitReadyMs;
   for(;;){
     if(cancelled())throw fault('CANCELLED','Server readiness wait cancelled');
+    remaining();
     try{return await once(options,command);}
     catch(e){
       if(!e.refused||!waitReadyMs)throw e;
       const left=end-Date.now();
       if(left<=0)throw fault('SERVER_NOT_READY','RCON not yet listening; command was not sent','查看启动日志和本项目端口。');
-      await new Promise(resolve=>setTimeout(resolve,Math.min(350,left)));
+      await new Promise(resolve=>setTimeout(resolve,remaining(Math.min(350,left))));
     }
   }
 }
@@ -39,6 +41,7 @@ async function once({host='127.0.0.1',port,password,timeoutMs=12000},command) {
   if(!Number.isInteger(timeoutMs)||timeoutMs<500||timeoutMs>30000)throw Error('Invalid RCON timeout');
   if(!['127.0.0.1','::1','localhost'].includes(host))throw Error('RCON is restricted to localhost; use a local SSH tunnel for remote servers.');
   if(typeof command!=='string'||!command.trim()||command.length>4096||/[\r\n\0]/.test(command))throw Error('A single nonempty command (up to 4096 characters) is required');
+  timeoutMs=remaining(timeoutMs);
   return new Promise((resolve,reject)=>{
     const socket=net.createConnection({host,port}), decoder=new PacketDecoder();let authorized=false, finished=false, sentinelSent=false, parts=[];
     const failed=reason=>fault(authorized?'RCON_OUTCOME_UNKNOWN':'RCON_CONNECT',
@@ -61,6 +64,7 @@ async function once({host='127.0.0.1',port,password,timeoutMs=12000},command) {
           if(p.id===-1)throw Error('RCON authentication failed');
           if(!authorized&&p.id===1&&p.type===2) {
             if(finished)return;
+            remaining();
             authorized=true;
             socket.write(packet(2,2,command));
           } else if(authorized&&p.id===2) {

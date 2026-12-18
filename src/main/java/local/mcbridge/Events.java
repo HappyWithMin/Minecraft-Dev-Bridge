@@ -13,7 +13,7 @@ import net.minecraft.network.chat.HoverEvent;
 
 /** Bounded event history. Click handlers never survive a change of connection. */
 final class Events {
-    private static final int CAPACITY=256;
+    private static final int CAPACITY=500;
     private record Click(String text,ClickEvent event,String hover) {}
     private record Entry(long seq,long tick,String time,String type,String text,boolean clipped,List<Click> clicks) {}
     private static JsonObject view(Entry e) {
@@ -77,7 +77,7 @@ final class Events {
         if(r.has("session")&&!session.equals(r.get("session").getAsString()))throw new IllegalStateException("Event session changed; read mc_events again");
         Entry event=null;
         for(Entry e:entries)if(e.seq==seq)event=e;
-        if(event==null)throw new IllegalArgumentException("No such event (it may have left the 256-entry buffer); read mc_events again");
+        if(event==null)throw new IllegalArgumentException("No such event (it may have left the 500-entry buffer); read mc_events again");
         if(index>=event.clicks.size())throw new IllegalArgumentException("That event has "+event.clicks.size()+" clickable part(s)");
         ClickEvent click=event.clicks.get(index).event;
         String action=click.action().getSerializedName();
@@ -94,7 +94,7 @@ final class Events {
     }
 
     JsonObject read(JsonObject request) {
-        int limit=request.has("limit")?Bridge.integer(request,"limit",1,80):8;
+        int limit=request.has("limit")?Bridge.integer(request,"limit",1,200):50;
         boolean forward=request.has("since");
         long since=forward?request.get("since").getAsLong():0;
         String contains=request.has("contains")?request.get("contains").getAsString():"";

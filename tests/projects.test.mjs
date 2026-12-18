@@ -20,7 +20,7 @@ test('project bindings reuse one installation while isolating worlds, clients an
     fs.writeFileSync(path.join(versionDir, version+'.jar'), 'test');
     const defaults = path.join(temp, 'defaults.json');
     fs.writeFileSync(defaults, JSON.stringify({minecraftRoot:mc, version, javaHome:path.join(temp,'java')}));
-    const env = {...process.env, MCBRIDGE_CONFIG:defaults, MCTESTLAB_HOME:'off'};
+    const env = {...process.env, MCBRIDGE_STORAGE_DIR:path.join(temp,'storage'), MCBRIDGE_CONFIG:defaults, MCTESTLAB_HOME:'off'};
     const invoke = (...args) => spawnSync(process.execPath, ['scripts/project.mjs', ...args], {cwd:process.cwd(), env, encoding:'utf8'});
     const projects = ['one','two'].map((name,i) => {
       const root=path.join(temp,name), server=path.join(root,'.dev','run');
@@ -74,7 +74,7 @@ test('lab bindings live in the shared instance and keep raw evidence outside the
     fs.writeFileSync(defaults, JSON.stringify({minecraftRoot:mc, version, javaHome:path.join(temp,'java')}));
     const lab = path.join(temp, 'lab'), project = path.join(temp, 'work', 'GTDemo');
     fs.mkdirSync(path.join(project, '.dev'), {recursive:true});
-    const env = {...process.env, MCBRIDGE_CONFIG:defaults, MCTESTLAB_HOME:lab};
+    const env = {...process.env, MCBRIDGE_STORAGE_DIR:path.join(temp,'storage'), MCBRIDGE_CONFIG:defaults, MCTESTLAB_HOME:lab};
     const invoke = (...args) => spawnSync(process.execPath, ['scripts/project.mjs', ...args], {cwd:process.cwd(), env, encoding:'utf8'});
     assert.notEqual(invoke('prepare', project).status, 0, 'no instance yet: plugdev must start it first');
     const instance = path.join(lab, 'instances', 'GTDemo'), server = path.join(instance, 'server');

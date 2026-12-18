@@ -1,11 +1,13 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { artifactReady, bridgeArtifact, chooseProfile, checkVersions, migrationTarget, serverHeader } from './versions.mjs';
+import { artifactReady, bridgeArtifact, chooseProfile, pinnedProfile, checkVersions, migrationTarget, serverHeader } from './versions.mjs';
 import { spawn, spawnSync } from 'node:child_process';
 import { root, libraries } from './paths.mjs';
+import {remaining} from './deadline.mjs';
 import {logTail,fault} from './diagnostics.mjs';
-import {evidenceZone} from './testlab.mjs';
+import {admitLaunch} from './storage/shared.mjs';
+import {evidenceZone,labHome} from './testlab.mjs';
 import {launchState,processState,checkControlPort} from './windows.mjs';
 import {isDownload,restorePacks} from './pack-cache.mjs';
 
@@ -39,28 +41,48 @@ export function pruneDownloads(gameDir,{maxFiles=12,maxBytes=512*1024**2}={}) {
   }
   return {removed,freedBytes,kept,keptBytes:bytes};
 }
+const bridgeProtocol=2,verifiedClients=new Map();
+function requireProtocol(status){
+  if(status.bridgeProtocol!==bridgeProtocol)
+    throw fault('CLIENT_PROTOCOL','Incompatible bridge client','请先正常关闭旧测试客户端，再用当前插件启动。');
+}
 export async function rpc(c,op,args={},timeoutMs=18000) {
   if(c.base&&!c.clientPort)throw fault('CLIENT_OFFLINE','ENOENT: this player has not been launched');
   const file=path.join(c.runtimeDir,'client','bridge-token.txt');
   if(!fs.existsSync(file))throw fault('CLIENT_OFFLINE','ENOENT: no active client token','核对 project，使用 mc_launch 启动本项目客户端。');
   const token=fs.readFileSync(file,'utf8').trim();
-  const response=await fetch(`http://127.0.0.1:${c.clientPort}/rpc`,{method:'POST',headers:{Authorization:`Bearer ${token}`,'Content-Type':'application/json'},body:JSON.stringify({...args,op}),signal:AbortSignal.timeout(Math.max(1,Math.ceil(timeoutMs)))});
+  const safe=['status','pulse','quit','stop'].includes(op);
+  const endpoint=c.runtimeDir+'\0'+c.clientPort;
+  if(!safe&&verifiedClients.get(endpoint)!==token)
+    requireProtocol(await rpc(c,'status',{fields:['pid']},Math.min(3000,timeoutMs)));
+  timeoutMs=remaining(timeoutMs);
+  const response=await fetch(`http://127.0.0.1:${c.clientPort}/rpc`,{method:'POST',headers:{Authorization:`Bearer ${token}`,'Content-Type':'application/json'},body:JSON.stringify({...args,op,bridgeProtocol,requestBudgetMs:Math.max(1,Math.min(15000,Math.ceil(timeoutMs)))}),signal:AbortSignal.timeout(Math.max(1,Math.ceil(timeoutMs)))});
   const data=await response.json();
   if(!response.ok||!data.ok)throw fault(data.code??(response.status===504?'TIMEOUT':'CLIENT_RPC'),data.error||('Bridge HTTP '+response.status),data.hint);
+  if(op==='status'||op==='pulse'){
+    if(verifiedClients.size>64)verifiedClients.clear();
+    if(data.bridgeProtocol===bridgeProtocol)verifiedClients.set(endpoint,token);
+    else verifiedClients.delete(endpoint);
+  }
   return data;
+}
+export function launchProfile(c,game){
+  return chooseProfile(c,game??migrationTarget,game?undefined:pinnedProfile(c));
 }
 export async function launch(c, game,{backend='auto',viewport}={}) {
   if(!['auto','vulkan','opengl'].includes(backend))throw Error('Invalid graphics backend');
-  const selected=chooseProfile(c,game ?? migrationTarget,!game && c.profilePinned ? c.version : undefined);
+  const selected=launchProfile(c,game);
   c={...c,version:selected.name};
   const versions=await checkVersions(selected.game,c,undefined,c.projectRoot);
   versions.bridge={...versions.bridge,profile:selected.name,game:selected.game,loader:selected.loader};
   const gameDir=path.join(c.runtimeDir,'client');
   try {
     const status=await rpc(c,'status',{fields:['pid','version','connected','screen','render','graphics']},2200);
+    requireProtocol(status);
     if(status.version !== selected.game) throw Error('Active client '+status.version+' differs from requested '+selected.game);
     return {alreadyRunning:true,...status,versions,settingsApplied:false};
   }catch(e) {
+    if(e.bridgeCode==='CLIENT_PROTOCOL')throw e;
     if(!/ENOENT|fetch failed|ECONNREFUSED/.test(String(e)))throw Error(`Existing endpoint could not be verified: ${e.message}`);
   }
   const statePath=path.join(gameDir,'launch-state.json');
@@ -74,6 +96,7 @@ export async function launch(c, game,{backend='auto',viewport}={}) {
   const runningGame=/Starting minecraft server version ([\w.-]+)/i.exec(serverHeader(c.serverDir))?.[1];
   if (runningGame && runningGame !== selected.game) throw Error('Server '+runningGame+' and selected client '+selected.game+' differ; select a matching server or explicitly pin the regression profile.');
   const {jars,profile}=libraries(c);
+  admitLaunch(labHome(),c,jars);
   if (!artifactReady(selected.game)) {
     const build=spawnSync(process.execPath,[path.join(root,'scripts','build.mjs'),'--config-stdin'],{
       input:JSON.stringify(c),encoding:'utf8',windowsHide:true});
@@ -87,7 +110,7 @@ export async function launch(c, game,{backend='auto',viewport}={}) {
   if(!Number.isInteger(idleSeconds)||idleSeconds<0||idleSeconds>86400)throw Error('idleTimeoutSeconds must be an integer from 0 to 86400');
   fs.mkdirSync(path.join(gameDir,'mods'),{recursive:true});
   const reuse=restorePacks(c);
-  const pruned={...pruneDownloads(gameDir,c.packCache),reuse};
+  const pruned={...(c.packCache?.pruneOnLaunch===true?pruneDownloads(gameDir,c.packCache):{removed:0,freedBytes:0}),reuse};
   fs.copyFileSync(bridgeArtifact(selected.game),path.join(gameDir,'mods','minecraft-dev-bridge.jar'));
   fs.writeFileSync(path.join(gameDir,'bridge-token.txt'),crypto.randomBytes(32).toString('hex'),{mode:0o600});
   const options=path.join(gameDir,'options.txt');

@@ -1,3 +1,4 @@
+import {isolateStorage} from './isolate-storage.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import net from 'node:net';
@@ -53,8 +54,9 @@ test('assertions reject missing fields and distinguish numeric and boolean value
   assert.throws(()=>checkAssertion({}, {path:'player.x',min:0}),/does not exist/);
 });
 
-test('plugin staging preserves an earlier staged JAR and rejects path traversal',async()=>{
+test('plugin staging preserves an earlier staged JAR and rejects path traversal',async t=>{
   const temp=fs.mkdtempSync(path.join(os.tmpdir(),'mcbridge-stage-test-'));
+  isolateStorage(t,temp);
   const c={serverDir:path.join(temp,'server'),runtimeDir:path.join(temp,'runtime')};
   const source=path.join(temp,'new.jar'), first=Buffer.from('504b03046669727374','hex'), second=Buffer.from('504b03047365636f6e64','hex');
   try {

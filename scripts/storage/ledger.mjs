@@ -18,14 +18,39 @@ export function locate(ctx,area,name,create=false){
 const find=(db,ctx,area,name)=>db.prepare('SELECT * FROM objects WHERE service=? AND area=? AND name=?').get(ctx.service,area,name);
 const alive=pid=>checkPid(pid)!=='gone';
 
-export function budget(db,ctx,dir) {
+function effectiveLimits(db,ctx,provider){
+  const limits={...ctx.policy.limits};
+  if(!ctx.policy.rules.length)return limits;
+  const members=db.prepare('SELECT service,binding,environment FROM services WHERE project=?').all(ctx.project);
+  for(const {match,limits:rule} of ctx.policy.rules){
+    if(match.projectId&&match.projectId!==ctx.project||match.providerId&&match.providerId!==provider||
+      !members.some(m=>(!match.serviceId||[m.binding,m.service].includes(match.serviceId))&&(!match.environment||match.environment===m.environment)))continue;
+    for(const [k,value] of Object.entries(rule))
+      limits[k]=(['minFreeMiB','warnFreeMiB'].includes(k)?Math.max:Math.min)(limits[k],value);
+  }
+  return limits;
+}
+// New project writes and shared admission consult the same committed and
+// reserved amounts while holding the same SQLite writer lock.
+export function usageFor(db,volume,project=null){
+  const q=db.prepare(`SELECT coalesce(sum(bytes+reserved),0) total,
+    coalesce(sum(bytes+reserved) FILTER(WHERE project=?),0) project,
+    coalesce(sum(bytes+reserved) FILTER(WHERE volume=?),0) vol,
+    coalesce(sum(reserved) FILTER(WHERE volume=?),0) held
+    FROM objects JOIN services USING(service) WHERE state!='legacy'`).get(project,volume,volume);
+  const shared=db.prepare(`SELECT coalesce(sum(bytes),0) total,
+    coalesce(sum(bytes) FILTER(WHERE volume=?),0) vol FROM shared_files`).get(volume);
+  return {account:q.total+shared.total,project:q.project,vol:q.vol+shared.vol,held:q.held,shared:shared.total};
+}
+export function budget(db,ctx,dir,provider='capture') {
   const volume=String(fs.statSync(dir,{bigint:true}).dev);
-  const q=db.prepare("SELECT coalesce(sum(o.bytes+o.reserved),0) total,coalesce(sum(CASE WHEN s.project=? THEN o.bytes+o.reserved ELSE 0 END),0) project,coalesce(sum(CASE WHEN o.volume=? THEN o.bytes+o.reserved ELSE 0 END),0) vol,coalesce(sum(CASE WHEN o.volume=? THEN o.reserved ELSE 0 END),0) held FROM objects o JOIN services s ON s.service=o.service WHERE o.state!='legacy'").get(ctx.project,volume,volume);
-  const free=physicalFree(dir),limits=ctx.policy.limits;
-  const remaining={account:Math.floor(limits.accountMiB*MiB)-q.total,project:Math.floor(limits.projectMiB*MiB)-q.project,volume:Math.floor(limits.volumeMiB*MiB)-q.vol,disk:free-Math.ceil(limits.minFreeMiB*MiB)-q.held};
+  const {account,project,shared,vol,held}=usageFor(db,volume,ctx.project);
+  const free=physicalFree(dir),limits=effectiveLimits(db,ctx,provider);
+  const used={account,volume:vol,project,shared};
+  const remaining={account:Math.floor(limits.accountMiB*MiB)-used.account,project:Math.floor(limits.projectMiB*MiB)-used.project,volume:Math.floor(limits.volumeMiB*MiB)-used.volume,disk:free-Math.ceil(limits.minFreeMiB*MiB)-held};
   const warnings=free<limits.warnFreeMiB*MiB?['LOW_DISK_SPACE']:[];
   for(const k of ['account','project','volume'])if(remaining[k]<=limits[k+'MiB']*MiB*(1-limits.warnAtPercent/100))warnings.push(k.toUpperCase()+'_QUOTA');
-  return {volume,free,remaining,warnings,available:Math.max(0,Math.min(...Object.values(remaining)))};
+  return {volume,free,limits,used,remaining,warnings,available:Math.max(0,Math.min(...Object.values(remaining)))};
 }
 export function reserve(ctx,area,name,kind,bytes,{retention='keep',runId,requestId}={}) {
   if(!Number.isSafeInteger(bytes)||bytes<=0||!['temp','keep'].includes(retention)||retention==='temp'&&area!=='captures')throw Error('Invalid reservation');
@@ -35,7 +60,7 @@ export function reserve(ctx,area,name,kind,bytes,{retention='keep',runId,request
     const old=find(db,ctx,area,name);
     if(old&&requestId&&old.id===requestId&&old.state==='pending'&&old.reserved===bytes&&old.retention===retention&&old.kind===kind)return old;
     if(old||stat(file))throw fault('STORAGE_COLLISION','Storage target already exists');
-    const b=budget(db,ctx,dir);
+    const b=budget(db,ctx,dir,area==='captures'?'capture':'bridge');
     if(bytes>b.available)throw fault('STORAGE_LIMIT','Insufficient project quota or disk space','用 mc_storage_status 查余额，主动降低采集规模或预览可回收内容。',{need:bytes,available:b.available,shortfall:bytes-b.available,scopes:Object.keys(b.remaining).filter(k=>b.remaining[k]<bytes)});
     const id=requestId??randomUUID();
     db.prepare("INSERT INTO objects(id,service,area,name,kind,run,volume,retention,state,reserved,created,writer) VALUES(?,?,?,?,?,?,?,?,'pending',?,?,?)")
@@ -168,7 +193,7 @@ export async function capture(c,options,single,retention='keep',rpc) {
     result=await rpc(c,single?'screenshot':'capture_start',{...options,storageId:name,runId:ticket.run,retention,
       minFreeBytes:Math.ceil(ctx.policy.limits.minFreeMiB*MiB)});
   }catch(e){
-    if(e.bridgeCode==='CLIENT_OFFLINE'||e.cause?.code==='ECONNREFUSED'||e.bridgeCode==='CLIENT_RPC')abandon(ctx,ticket);
+    if(e.bridgeCode==='CLIENT_PROTOCOL'||e.bridgeCode==='CLIENT_OFFLINE'||e.cause?.code==='ECONNREFUSED'||e.bridgeCode==='CLIENT_RPC')abandon(ctx,ticket);
     throw e;
   }
   if((single?result.captureId:result.id)!==name){

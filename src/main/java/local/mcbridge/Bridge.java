@@ -59,7 +59,7 @@ public class Bridge implements ClientModInitializer {
     private static JsonObject pulse() {
         long now=System.nanoTime(), t=lastTickNs, f=lastFrameNs;
         long tickAge=(now-(t==0?START:t))/1_000_000,frameAge=(now-(f==0?START:f))/1_000_000;
-        return obj("ok",true,"pid",ProcessHandle.current().pid(),"tickAgeMs",Math.max(0,tickAge),
+        return obj("ok",true,"bridgeProtocol",2,"pid",ProcessHandle.current().pid(),"tickAgeMs",Math.max(0,tickAge),
             "frameAgeMs",Math.max(0,frameAge),"firstTick",t!=0,"firstFrame",f!=0,
             "stalled",t!=0&&f!=0&&(tickAge>=2000||frameAge>=2000),"graphics",graphics);
     }
@@ -129,12 +129,17 @@ public class Bridge implements ClientModInitializer {
                     JsonObject request = JsonParser.parseString(new String(body, StandardCharsets.UTF_8)).getAsJsonObject();
                     idle.touch(System.nanoTime());
                     String operation=string(request,"op");
+                    if (!Set.of("status","pulse","stop","quit").contains(operation) &&
+                        (!request.has("bridgeProtocol") || request.get("bridgeProtocol").getAsInt()!=2)) {
+                        code=409; throw new IllegalArgumentException("Incompatible Minecraft Dev Bridge protocol. Restart with the same plugin version.");
+                    }
                     if(operation.equals("pulse"))result=pulse();
                     else {
                         if (JOBS.size() >= MAX_PENDING) {code=429; throw new IllegalStateException("Queue full");}
                         CompletableFuture<JsonObject> future = new CompletableFuture<>();
                         boolean read=operation.equals("status");
                         long timeout=read&&request.has("budgetMs")?integer(request,"budgetMs",1,15000):15000;
+                        if(request.has("requestBudgetMs"))timeout=Math.min(timeout,integer(request,"requestBudgetMs",1,15000));
                         Job job = new Job(request, future, System.nanoTime()+TimeUnit.MILLISECONDS.toNanos(timeout));
                         JOBS.add(job);
                         try { result = future.get(timeout+(read?30:1000), TimeUnit.MILLISECONDS); }
@@ -466,6 +471,7 @@ public class Bridge implements ClientModInitializer {
         s.addProperty("keysRemainingMs",VirtualInput.remainingMs());
         s.addProperty("turnRemainingMs",turning?Math.max(1,(turnStart+turnNanos-System.nanoTime())/1000000):0);
         s.addProperty("pid",ProcessHandle.current().pid());
+        s.addProperty("bridgeProtocol",2);
         Screen screen=mc.gui.screen();
         s.addProperty("screen",screen==null?null:screen.getClass().getName());
         JsonArray widgets=new JsonArray();
@@ -496,18 +502,16 @@ public class Bridge implements ClientModInitializer {
             player.addProperty("food",p.getFoodData().getFoodLevel());
             s.addProperty("containerId",p.containerMenu.containerId);
             // 读取渲染器当前选择的目标，避免移动或方块更新后立即误点。
-            var target = obj("type",mc.hitResult==null ? "MISS" : mc.hitResult.getType().name());
+            var target = obj("type",mc.hitResult==null ? "miss" : mc.hitResult.getType().name().toLowerCase(Locale.ROOT));
             if (mc.hitResult instanceof BlockHitResult block && block.getType()==HitResult.Type.BLOCK && mc.level!=null) {
                 var pos=block.getBlockPos();
                 target.addProperty("x",pos.getX());
                 target.addProperty("y",pos.getY());
                 target.addProperty("z",pos.getZ());
-                target.addProperty("face",block.getDirection().name());
+                target.addProperty("face",block.getDirection().name().toLowerCase(Locale.ROOT));
                 target.addProperty("block",BuiltInRegistries.BLOCK.getKey(mc.level.getBlockState(pos).getBlock()).toString());
             } else if (mc.hitResult instanceof EntityHitResult entity) {
-                target.addProperty("name",entity.getEntity().getName().getString());
-                target.addProperty("id",entity.getEntity().getId());
-                target.addProperty("entity",BuiltInRegistries.ENTITY_TYPE.getKey(entity.getEntity().getType()).toString());
+                target=Observe.entity(mc,entity.getEntity());
             }
             target.addProperty("kind",target.get("type").getAsString().toLowerCase(Locale.ROOT));
             s.add("target",target);

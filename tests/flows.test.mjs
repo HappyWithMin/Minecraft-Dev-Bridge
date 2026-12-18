@@ -1,3 +1,4 @@
+import {isolateStorage} from './isolate-storage.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -15,6 +16,7 @@ import {removeTree} from '../scripts/copy-tree.mjs';
 
 const temp=t=>{
   const root=fs.mkdtempSync(path.join(os.tmpdir(),'mcbridge-flow-'));
+  isolateStorage(t,root);
   t.after(()=>{assert.equal(path.dirname(root),os.tmpdir());removeTree(root);});
   return root;
 };
@@ -124,6 +126,15 @@ test('console-only runs do not stop a nonexistent client and report the first re
   assert.equal(JSON.parse(fs.readFileSync(bad.reportPath)).failedStepInput.args.command,'function foo');
   await assert.rejects(rcon({port,password:'test',timeoutMs:500},'timeout'),e=>e.bridgeCode==='RCON_OUTCOME_UNKNOWN');
   assert.equal(sent,4);
+  const batch=await run(Array(13).fill('list'));
+  assert.equal(batch.passed,true);
+  assert.equal(batch.steps.length,13);
+  assert.equal(sent,17);
+  const {withDeadline}=await import('../scripts/deadline.mjs');
+  await assert.rejects(withDeadline(Date.now()+100,()=>rcon({port,password:'test',timeoutMs:10000},'timeout')),e=>e.bridgeCode==='RCON_OUTCOME_UNKNOWN');
+  assert.equal(sent,18);
+  await assert.rejects(withDeadline(Date.now()-1,()=>rcon({port,password:'test'},'list')),e=>e.bridgeCode==='SCENARIO_TIMEOUT');
+  assert.equal(sent,18);
 });
 test('MCP text and structured tool results agree',async()=>{
   const r=await content('mc_run_scenario',{validateOnly:true,name:'check',steps:[{waitMs:0}]});
@@ -146,4 +157,19 @@ test('bounded offline audit detects historical false passes without leaking logs
   assert.equal(r.reports.movements,1);assert.equal(r.reports.passedDespiteRejection,1);
   assert.equal(r.reports.failures.MISSED_LANDING,1);assert.equal(r.captures.missedRenderSlots,4);
   assert.equal(r.coverage.skipped,1);assert.doesNotMatch(JSON.stringify(r),/secret/);
+});
+
+test('command errors preserve complete redacted feedback and explicit negative assertions',()=>{
+  const message='Unknown command: '+'a'.repeat(800)+' password=SECRET tail';
+  assert.throws(()=>checkOutput(message),e=>e.bridgeCode==='COMMAND_SYNTAX'&&e.details.output.endsWith('[REDACTED] tail')&&!JSON.stringify(e).includes('SECRET'));
+  assert.equal(checkOutput(message,{expect:'tail',allowError:true}).outcome,'rejected');
+  assert.throws(()=>checkOutput(message,{expect:'missing',allowError:true}),e=>e.bridgeCode==='COMMAND_EXPECTATION');
+});
+test('independent runtimes support activity and explicit scenario detail',async t=>{
+  const runtimeDir=temp(t),c={runtimeDir,projectId:'independent'};
+  recordCall(c,'mc_status',Date.now(),{available:true});
+  assert.equal(history(c,{}).total,1);
+  const run=detail=>execute('mc_run_scenario',{name:'legacy',steps:[{waitMs:1}],...(detail?{detail}:{})},c);
+  assert.equal((await run()).steps[0].result.waitedMs,1);
+  assert.equal((await run('summary')).steps[0].waitMs,1);
 });

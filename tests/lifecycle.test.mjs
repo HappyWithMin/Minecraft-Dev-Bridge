@@ -1,3 +1,4 @@
+import {isolateStorage} from './isolate-storage.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import path from 'node:path';
@@ -13,6 +14,7 @@ import {removeTree} from '../scripts/copy-tree.mjs';
 
 function env(t) {
   const dir=fs.mkdtempSync(path.join(os.tmpdir(),'bridge-runtime-'));
+  isolateStorage(t,dir);
   fs.mkdirSync(path.join(dir,'client','logs'),{recursive:true});
   fs.mkdirSync(path.join(dir,'client','crash-reports'),{recursive:true});
   t.after(()=>{assert.equal(path.dirname(dir),os.tmpdir());removeTree(dir);});

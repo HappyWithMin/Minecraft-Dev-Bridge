@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import {randomUUID} from 'node:crypto';
-import {assertDir,layout,verifyScope,store,stamp,identity,stat,hash,currentRun,MiB} from './db.mjs';
+import {assertDir,layout,verifyScope,store,stamp,identity,stat,hash,currentRun,MiB,storageHome,policy} from './db.mjs';
 import {budget,expiry,reconcile,validCapture} from './ledger.mjs';
 
 // Explicit inventory only. Ordinary status, input and capture polling never walk the laboratory.
@@ -64,7 +64,7 @@ export function refresh(ctx) {
     }
     const remove=db.prepare("DELETE FROM objects WHERE id=? AND state!='pending'");
     for(const r of db.prepare('SELECT id,area,name,state,created FROM objects WHERE service=?').all(ctx.service)){
-      if(r.created>=start||r.state==='pending'||names.has(r.area+'/'+r.name))continue;
+      if(r.created>=start||r.state==='pending'||r.state==='imported'||names.has(r.area+'/'+r.name))continue;
       if(roots[r.area]&&!stat(path.join(roots[r.area],r.name)))remove.run(r.id);
     }
     db.prepare('UPDATE services SET lastScan=? WHERE service=?').run(Date.now(),ctx.service);
@@ -82,14 +82,18 @@ export function storageStatus(c,args={}){
   const scanned=scan?refresh(ctx):undefined;
   if(!scan)reconcile(ctx);
   return store(ctx,db=>{
-    const b=budget(db,ctx,ctx.runtime);
+    let volumePath=ctx.dirs.captures;
+    while(!stat(volumePath)&&path.dirname(volumePath)!==volumePath)volumePath=path.dirname(volumePath);
+    const b=budget(db,ctx,volumePath);
     const usage=db.prepare("SELECT count(*) items,coalesce(sum(CASE WHEN state='legacy' THEN bytes ELSE 0 END),0) legacyBytes,coalesce(sum(CASE WHEN state!='legacy' THEN bytes ELSE 0 END),0) managedBytes,coalesce(sum(reserved),0) reservedBytes,coalesce(sum(CASE WHEN retention='keep' OR state NOT IN ('ready','pending') THEN bytes ELSE 0 END),0) protectedBytes,coalesce(sum(CASE WHEN retention='temp' AND state='ready' THEN bytes ELSE 0 END),0) temporaryBytes FROM objects WHERE "+filter).get(...values);
     const lastScan=db.prepare('SELECT lastScan FROM services WHERE service=?').get(ctx.service).lastScan;
     const physical=db.prepare('SELECT coalesce(sum(bytes),0) bytes FROM (SELECT max(bytes) bytes FROM physical WHERE service=? GROUP BY physicalId)').get(ctx.service).bytes;
     const dup=db.prepare('SELECT coalesce(sum(n),0) n FROM (SELECT count(*)-1 n FROM physical WHERE service=? AND sha IS NOT NULL GROUP BY sha)').get(ctx.service).n;
-    const {limits,cleanupMode}=ctx.policy;
+    const {limits,used}=b,{cleanupMode}=ctx.policy;
     const categories=Object.fromEntries(db.prepare('SELECT area,sum(bytes) bytes FROM objects WHERE '+filter+' GROUP BY area').all(...values).map(r=>[r.area,r.bytes]));
-    const result={...scope,volume:b.volume,cleanupMode,usage,totals:usage,categories,projectUsedBytes:limits.projectMiB*MiB-b.remaining.project,
+    const result={...scope,volume:b.volume,cleanupMode,usage,totals:usage,categories,projectUsedBytes:used.project,
+      accountUsedBytes:used.account,accountLimitBytes:limits.accountMiB*MiB,volumeUsedBytes:used.volume,volumeLimitBytes:limits.volumeMiB*MiB,
+      sharedUsedBytes:used.shared,sharedLimitBytes:limits.sharedMiB*MiB,sharedRemainingBytes:limits.sharedMiB*MiB-used.shared,
       projectLimitBytes:limits.projectMiB*MiB,remaining:b.remaining,availableBytes:b.available,freeBytes:b.free,warnings:b.warnings,
       inventory:lastScan?{asOf:lastScan,physicalBytes:physical,duplicateShots:dup,...scanned}:null};
     if(details){
@@ -113,16 +117,40 @@ export function runSummary(c){
 export function packBudget(ctx,overrides={}){
   const cap=Math.floor(ctx.policy.limits.packMiB*MiB);
   const elsewhere=store(ctx,db=>db.prepare("SELECT coalesce(sum(n),0) n FROM (SELECT max(p.bytes) n FROM physical p JOIN services s ON s.service=p.service WHERE s.project=? AND s.service<>? AND p.area='downloads' GROUP BY p.physicalId)").get(ctx.project,ctx.service).n);
-  return {maxFiles:overrides.maxFiles??12,maxBytes:overrides.maxBytes??Math.max(0,cap-elsewhere),
+  return {pruneOnLaunch:overrides.pruneOnLaunch===true,maxFiles:overrides.maxFiles??12,maxBytes:Math.min(overrides.maxBytes??cap,Math.max(0,cap-elsewhere)),
     minFreeBytes:Math.ceil(ctx.policy.limits.minFreeMiB*MiB)};
 }
 export function overall(ctx,projectOnly=false){
-  const id=projectOnly?ctx.project:null;
-  return store(ctx,db=>({
+  return store(ctx,db=>totalsFor(db,projectOnly?ctx.project:null));
+}
+function totalsFor(db,id){
+  return {
     ...db.prepare("SELECT count(*) services,count(DISTINCT project) projects FROM services WHERE (? IS NULL OR project=?)").get(id,id),
     ...db.prepare("SELECT count(*) items,coalesce(sum(bytes),0) bytes,coalesce(sum(reserved),0) reservedBytes,coalesce(sum(CASE WHEN state='legacy' THEN 1 ELSE 0 END),0) legacy FROM objects JOIN services USING(service) WHERE (? IS NULL OR project=?)").get(id,id),
     ...db.prepare('SELECT count(*) files,coalesce(sum(n),0) uniquePhysicalBytes FROM (SELECT physicalId,max(bytes) n FROM physical JOIN services USING(service) WHERE (? IS NULL OR project=?) GROUP BY physicalId)').get(id,id),
     journal:db.prepare('PRAGMA journal_mode').get().journal_mode,
     integrity:db.prepare('PRAGMA quick_check').get().quick_check
-  }));
+  };
+}
+export function accountSummary(detail=false){
+  const home=storageHome(),p=policy(home),ctx={home};
+  return store(ctx,db=>{
+    const totals=totalsFor(db,null);
+    const projects=db.prepare("SELECT project projectId,count(DISTINCT service) roots,sum(bytes+reserved) usedBytes FROM objects JOIN services USING(service) WHERE state!='legacy' GROUP BY project ORDER BY usedBytes DESC").all();
+    for(const row of projects)row.limitBytes=(p.projects[row.projectId]?.projectMiB??p.limits.projectMiB)*MiB;
+    const volumes=db.prepare("SELECT volume,sum(n) usedBytes FROM (SELECT volume,bytes+reserved n FROM objects WHERE state!='legacy' UNION ALL SELECT volume,bytes FROM shared_files) GROUP BY volume").all();
+    const shared=db.prepare('SELECT count(*) files,coalesce(sum(bytes),0) usedBytes FROM shared_files').get();
+    const usedBytes=volumes.reduce((sum,row)=>sum+row.usedBytes,0);
+    const roots=detail?db.prepare('SELECT service,project,runtime,lastScan FROM services ORDER BY project,runtime').all():undefined;
+    const services=db.prepare(`SELECT s.service serviceId,s.project projectId,count(o.id) items,
+      coalesce(sum(o.bytes),0) managedBytes,coalesce(sum(o.reserved),0) reservedBytes,
+      coalesce(sum(CASE WHEN o.retention='keep' OR o.state!='ready' THEN o.bytes ELSE 0 END),0) protectedBytes,
+      coalesce(sum(CASE WHEN o.retention='temp' AND o.state='ready' THEN o.bytes ELSE 0 END),0) temporaryBytes,
+      coalesce(sum(CASE WHEN o.retention='temp' AND o.state='ready' AND
+        coalesce(o.released+?,o.finished+CASE WHEN o.kind='clip' THEN ? ELSE ? END)<=? THEN o.bytes ELSE 0 END),0) expiredBytes
+      FROM services s LEFT JOIN objects o ON o.service=s.service AND o.state!='legacy' GROUP BY s.service`)
+      .all(p.retention.releaseGraceMinutes*60000,p.retention.clipHours*3600000,p.retention.temporaryHours*3600000,Date.now());
+    const {node:nodeId}=db.prepare('SELECT node FROM meta').get();
+    return {version:1,nodeId,asOf:Date.now(),policyVersion:p.version,partial:false,services,totals,limits:p.limits,usedBytes,projects,volumes,shared,roots};
+  });
 }

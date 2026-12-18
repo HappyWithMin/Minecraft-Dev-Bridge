@@ -1,3 +1,4 @@
+import {isolateStorage} from './isolate-storage.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import path from 'node:path';
@@ -17,6 +18,7 @@ import {copyTree,removeTree} from '../scripts/copy-tree.mjs';
 
 function fixture(t){
  const home=fs.mkdtempSync(path.join(os.tmpdir(),'bridge-审查-'));
+  isolateStorage(t,home);
  t.after(()=>{assert.equal(path.dirname(home),os.tmpdir());removeTree(home);});
  const projectRoot=path.join(home,'work','Case'),instance=path.join(home,'instances','Case');
  const c={serverDir:path.join(instance,'server'),runtimeDir:path.join(instance,'bridge'),projectRoot};
@@ -133,4 +135,33 @@ test('rebuildable cleanup checks stopped owner, changed source and a fresh one-u
  assert.deepEqual(fs.readFileSync(source),data);assert.equal(fs.existsSync(cache),false);
  await assert.rejects(clean(second.planId),e=>e.bridgeCode==='STALE_PLAN');
  assert.equal(restorePacks(c).restored,1);assert.deepEqual(fs.readFileSync(cache),data);
+});
+
+test('event regex waits page across non-matches without advancing past the first match',async()=>{
+  const r=await waitForEvent(async query=>{
+    assert.equal(query.matches,undefined);
+    return query.since===0?{latest:4,truncated:true,next:2,events:[{text:'miss',seq:1},{text:'miss',seq:2}]}:
+      {latest:4,next:4,events:[{text:'ready 1',seq:3},{text:'ready 2',seq:4}]};
+  },{event:{since:0,matches:'^ready [0-9]$'}});
+  assert.equal(r.next,3);
+  const validate=args=>execute('mc_run_scenario',{validateOnly:true,name:'event',steps:[args]});
+  await validate({tool:'mc_events',args:{limit:200}});
+  await assert.rejects(validate({tool:'mc_wait',args:{event:{matches:'('}}}),/pattern/);
+});
+test('staged package replaces obsolete sources, keeps other files and can roll back',async t=>{
+  const {prepareSource}=await import('../scripts/install-local.mjs');
+  const {home}=fixture(t),target=path.join(home,'packaged'),source=path.join(target,'src','main');
+  fs.mkdirSync(source,{recursive:true});fs.writeFileSync(path.join(source,'Obsolete.java'),'obsolete');
+  fs.writeFileSync(path.join(target,'local.txt'),'local');
+  const backup=prepareSource(target);
+  assert.equal(fs.readFileSync(path.join(backup,'src','main','Obsolete.java'),'utf8'),'obsolete');
+  assert.equal(fs.existsSync(path.join(source,'Obsolete.java')),false);
+  assert.equal(fs.readFileSync(path.join(target,'local.txt'),'utf8'),'local');
+  assert.equal(readJson(path.join(target,'package.json')).version,readJson(path.join(target,'.codex-plugin','plugin.json')).version);
+  assert.equal(readJson(path.join(target,'package.json')).version,readJson(path.join(target,'.claude-plugin','plugin.json')).version);
+  const local=path.join(target,'src','marker.txt');fs.writeFileSync(local,'keep');
+  fs.renameSync(path.join(target,'.claude-plugin'),path.join(target,'old-manifest'));
+  fs.symlinkSync(path.join(target,'old-manifest'),path.join(target,'.claude-plugin'),process.platform==='win32'?'junction':'dir');
+  assert.throws(()=>prepareSource(target),/Linked/);
+  assert.equal(fs.readFileSync(local,'utf8'),'keep');
 });

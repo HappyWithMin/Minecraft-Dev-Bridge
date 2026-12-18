@@ -1,3 +1,4 @@
+import {isolateStorage} from './isolate-storage.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -14,6 +15,7 @@ import {removeTree} from '../scripts/copy-tree.mjs';
 
 function fixture(t){
  const home=fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(),'bridge-空间-')));
+  isolateStorage(t,home);
  const old=process.env.MCTESTLAB_HOME;
  process.env.MCTESTLAB_HOME=home;
  t.after(()=>{if(old===undefined)delete process.env.MCTESTLAB_HOME;else process.env.MCTESTLAB_HOME=old;
@@ -123,4 +125,116 @@ test('power-loss residue and changed policy never turn evidence into expired tem
  store(b.ctx,db=>db.prepare('UPDATE objects SET created=0 WHERE id=?').run(b.t.id));reconcile(b.ctx);
  const s=storageStatus(c,{details:true});
  assert.equal(s.entries.find(e=>e.name===b.name).state,'incomplete');assert.ok(fs.existsSync(a.dir));
+});
+
+test('independent runtimes, shared lab and players charge the same mapped project across services',t=>{
+  const {c,home,policy}=fixture(t);
+  const independent={runtimeDir:path.join(home,'separate'),serverDir:path.join(home,'work','A','servers','one'),serviceId:'local'};
+  const second={...independent,runtimeDir:path.join(home,'elsewhere')};
+  policy({projectRoots:{other:[path.join(home,'work')],p1:[path.join(home,'work','A')]},
+    limits:{projectMiB:1,minFreeMiB:0},projects:{p1:{projectMiB:2}}});
+  const ctx=layout(independent);
+  assert.equal(ctx.project,'p1');
+  assert.equal(layout(c).home,ctx.home);
+  assert.equal(layout({runtimeDir:path.join(home,'unknown')}).project,'unassigned');
+  assert.deepEqual([defaults.limits.accountMiB,defaults.limits.volumeMiB,defaults.limits.projectMiB,defaults.limits.sharedMiB],[102400,81920,30720,20480]);
+  reserve(ctx,'reports','a','report',MiB);
+  reserve(layout(second),'reports','b','report',MiB);
+  assert.equal(storageStatus(c).remaining.project,0);
+  assert.throws(()=>reserve(layout(c),'reports','c','report',1),e=>e.details.scopes.includes('project'));
+  assert.equal(layout({...independent,projectId:'other'}).policy.limits.projectMiB,1);
+  assert.throws(()=>storageStatus({...independent,projectId:'other'}),e=>e.bridgeCode==='STORAGE_OWNER');
+});
+test('shared allowance is separate, verified, idempotent and subject to disk and account caps',async t=>{
+  const {admitShared,syncShared,admitLaunch}=await import('../scripts/storage/shared.mjs');
+  const {hash}=await import('../scripts/storage/db.mjs');
+  const {accountSummary}=await import('../scripts/storage/catalog.mjs');
+  const {home,policy,c}=fixture(t);
+  const dir=path.join(home,'servers','paper-26.4'),jar=path.join(dir,'paper-26.4-1.jar'),repo=jar.slice(0,-4);
+  fs.mkdirSync(repo,{recursive:true});fs.writeFileSync(path.join(repo,'.ready'),'');
+  fs.writeFileSync(jar,'paper');
+  fs.writeFileSync(path.join(dir,'meta.json'),JSON.stringify({project:'paper',mcVersion:'26.4',buildId:1,jarName:path.basename(jar),sha256:hash('paper')}));
+  for(const name of ['shared','account','volume']){
+    policy({limits:{[name+'MiB']:0,minFreeMiB:0}});
+    assert.throws(()=>admitShared(home,jar),e=>e.details.scopes.includes(name));
+  }
+  policy({limits:{projectMiB:0,minFreeMiB:0}});
+  assert.ok(admitShared(home,jar).added);
+  assert.equal(admitShared(home,jar).added,false);
+  assert.equal(storageStatus(c).projectUsedBytes,0);
+  assert.equal(storageStatus(c).volumeUsedBytes,5);
+  const client='clients/versions/26.4/26.4.jar';
+  fs.mkdirSync(path.dirname(path.join(home,client)),{recursive:true});fs.writeFileSync(path.join(home,client),'client');
+  fs.writeFileSync(path.join(home,'storage','shared.json'),JSON.stringify({[client]:hash('client')}));
+  policy({limits:{sharedMiB:10/MiB,minFreeMiB:0}});
+  assert.throws(()=>syncShared(home),e=>e.details.scopes.includes('shared'));
+  assert.equal(accountSummary().shared.usedBytes,5);
+  policy();
+  admitLaunch(home,{...c,minecraftRoot:path.join(home,'clients')},[path.join(home,client)]);
+  assert.equal(syncShared(home),2);
+  assert.equal(accountSummary().usedBytes,11);
+  assert.throws(()=>layout({...c,reportDir:dir}),e=>e.bridgeCode==='STORAGE_OWNER');
+  assert.throws(()=>layout({runtimeDir:path.join(home,'clients','arbitrary')}),e=>e.bridgeCode==='STORAGE_OWNER');
+  const plugin=path.join(c.serverDir,'plugin.jar');fs.writeFileSync(plugin,'paper');
+  assert.throws(()=>admitShared(home,plugin),/Only prepared/);
+  fs.writeFileSync(jar,'tamper');assert.throws(()=>admitShared(home,jar),/digest/);
+  fs.unlinkSync(jar);fs.unlinkSync(path.join(dir,'meta.json'));
+  syncShared(home);assert.equal(storageStatus(c).accountUsedBytes,6);
+  policy({limits:{accountMiB:1,minFreeMiB:0}});
+  assert.throws(()=>reserve(layout(c),'reports','test','report',MiB),e=>e.details.scopes.includes('account'));
+});
+test('v2 import retains references, per-volume totals and protected batches across repeated opens',async t=>{
+  const {DatabaseSync}=await import('node:sqlite');
+  const {home,policy}=fixture(t),runtime=path.join(home,'independent');
+  fs.mkdirSync(runtime);policy({limits:{serviceMiB:1,minFreeMiB:0}});
+  const db=new DatabaseSync(path.join(home,'storage','index.sqlite'));
+  db.exec("CREATE TABLE roots(id,dir,service,project,volume,server,environment,type); CREATE TABLE items(id,root,rel,kind,run,bytes,reserved,created,finished); CREATE TABLE refs(item,holder); CREATE TABLE plans(id); CREATE TABLE launching(root); CREATE TABLE audit(at); PRAGMA user_version=2");
+  db.prepare("INSERT INTO roots VALUES('r',?,'s','legacy',?,NULL,'local','runtime')").run(runtime,String(fs.statSync(runtime,{bigint:true}).dev));
+  const id=randomUUID();
+  for(const n of ['a','b'])db.prepare("INSERT INTO items VALUES(?,'r',?,'legacy-frame','run',512000,0,0,1)").run(n,'client/screenshots/captures/'+id+'/'+n);
+  db.exec("INSERT INTO refs VALUES('a','holder')");db.close();
+  const c={runtimeDir:runtime},status=storageStatus(c,{details:true});
+  assert.equal(status.entries.length,1);assert.equal(status.entries[0].retention,'keep');
+  assert.equal(status.projectId,'legacy');assert.equal(status.projectUsedBytes,1024000);
+  assert.equal(storageStatus(c).remaining.project,MiB-1024000);
+  assert.throws(()=>reserve(layout(c),'reports','test','report',MiB),e=>e.bridgeCode==='STORAGE_LIMIT');
+  assert.equal(store(layout(c),db=>db.prepare('SELECT count(*) n FROM refs').get().n),1);
+  assert.equal(fs.readdirSync(path.join(home,'storage')).filter(n=>n.endsWith('.bak')).length,1);
+});
+
+test('upstream per-directory managed items import only once and summaries still merge by node',async t=>{
+  const {DatabaseSync}=await import('node:sqlite');
+  const {snapshot,merge}=await import('../scripts/storage-cli.mjs');
+  const {home}=fixture(t),runtimeDir=path.join(home,'local'),c={runtimeDir,projectId:'local'};
+  const local=path.join(runtimeDir,'storage');
+  fs.mkdirSync(local,{recursive:true});
+  const ctx=layout(c),db=new DatabaseSync(path.join(local,'index.sqlite'));
+  db.exec('CREATE TABLE lab_meta(version); INSERT INTO lab_meta VALUES(1); CREATE TABLE services(service,owner,dirs,runtime); CREATE TABLE objects(id,service,area,name,kind,run,volume,state,bytes,reserved,created,finished)');
+  db.prepare("INSERT INTO services VALUES('old',?,?,?)").run(ctx.owner,JSON.stringify(ctx.dirs),ctx.runtime);
+  db.exec("INSERT INTO objects VALUES('item','old','reports','a.json','report','run','v','ready',1234,0,1,2)");db.close();
+  assert.equal(storageStatus(c).projectUsedBytes,1234);
+  assert.equal(storageStatus(c).projectUsedBytes,1234);
+  const a=snapshot(),b=snapshot();
+  assert.equal(merge([a,b]).projects[0].managedBytes,1234);
+  assert.equal(a.usedBytes,1234);
+});
+
+test('a failed historical upgrade rolls back schema changes without invalidating v2',async t=>{
+  const {DatabaseSync}=await import('node:sqlite');
+  const {home,c}=fixture(t),file=path.join(home,'storage','index.sqlite');
+  const db=new DatabaseSync(file);
+  db.exec("CREATE TABLE plans(id); INSERT INTO plans VALUES('untouched'); CREATE TABLE launching(root); CREATE TABLE audit(at); CREATE TABLE roots(id); PRAGMA user_version=2");
+  db.close();
+  assert.throws(()=>storageStatus(c),/no such table: items/);
+  const check=new DatabaseSync(file,{readOnly:true});
+  try{
+    assert.equal(check.prepare('PRAGMA user_version').get().user_version,2);
+    assert.equal(check.prepare('SELECT id FROM plans').get().id,'untouched');
+    assert.equal(check.prepare("SELECT count(*) n FROM sqlite_master WHERE name='objects'").get().n,0);
+  }finally{check.close();}
+});
+test('an independent config can query quota before first launch without creating a runtime',t=>{
+  const {home}=fixture(t),runtimeDir=path.join(home,'not-created');
+  assert.equal(storageStatus({runtimeDir,projectId:'new-project'}).accountUsedBytes,0);
+  assert.ok(!fs.existsSync(runtimeDir));
 });

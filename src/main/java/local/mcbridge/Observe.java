@@ -81,7 +81,7 @@ public final class Observe {
         player.add("effects",effects);
     }
 
-    private static JsonObject entity(Minecraft mc,Entity e) {
+    static JsonObject entity(Minecraft mc,Entity e) {
         return Bridge.obj("type","entity","entity",BuiltInRegistries.ENTITY_TYPE.getKey(e.getType()).toString(),"id",e.getId(),"uuid",e.getUUID().toString(),"name",e.getName().getString(),"customName",e.getCustomName()==null?null:e.getCustomName().getString(),"x",e.getX(),"y",e.getY(),"z",e.getZ(),"distance",(double)e.distanceTo(mc.player));
     }
 
