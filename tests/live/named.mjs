@@ -6,7 +6,8 @@ import path from 'node:path';
 export default async function named(){
   await attempt('named client lifecycle',async()=>{
     const first=await t('mc_status',{fields:['pid','connected']});
-    await t('mc_shutdown',{expectedPid:first.pid});
+    // The multiplayer suite may already have shut down every client.
+    if(first.available!==false)await t('mc_shutdown',{expectedPid:first.pid});
     for(let i=0;i<60;i++){
       if(!(await t('mc_players')).players.some(p=>p.running))break;
       await sleep(500);

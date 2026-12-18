@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import {spawn} from 'node:child_process';
 import {randomUUID} from 'node:crypto';
-import {layout,store,defaults,MiB} from '../scripts/storage/db.mjs';
+import {layout,store,defaults,MiB,indexPath,identity,stamp,hash,stat} from '../scripts/storage/db.mjs';
 import {reserve,settle,retain,writeProtected,capture,reconcile,abandon} from '../scripts/storage/ledger.mjs';
 import {overall,refresh,storageStatus} from '../scripts/storage/catalog.mjs';
 import {planCleanup,executeCleanup,withLaunch} from '../scripts/storage/cleanup.mjs';
@@ -194,13 +194,37 @@ test('v2 import retains references, per-volume totals and protected batches acro
   const id=randomUUID();
   for(const n of ['a','b'])db.prepare("INSERT INTO items VALUES(?,'r',?,'legacy-frame','run',512000,0,0,1)").run(n,'client/screenshots/captures/'+id+'/'+n);
   db.exec("INSERT INTO refs VALUES('a','holder')");db.close();
-  const c={runtimeDir:runtime},status=storageStatus(c,{details:true});
+  const legacy=path.join(home,'storage','index.sqlite'),initial=hash(fs.readFileSync(legacy));
+  const c={runtimeDir:runtime},status=storageStatus(c,{details:true,rootId:'r',serviceId:'s'});
   assert.equal(status.entries.length,1);assert.equal(status.entries[0].retention,'keep');
   assert.equal(status.projectId,'legacy');assert.equal(status.projectUsedBytes,1024000);
   assert.equal(storageStatus(c).remaining.project,MiB-1024000);
   assert.throws(()=>reserve(layout(c),'reports','test','report',MiB),e=>e.bridgeCode==='STORAGE_LIMIT');
   assert.equal(store(layout(c),db=>db.prepare('SELECT count(*) n FROM refs').get().n),1);
-  assert.equal(fs.readdirSync(path.join(home,'storage')).filter(n=>n.endsWith('.bak')).length,1);
+  assert.equal(hash(fs.readFileSync(legacy)),initial);
+  assert.ok(fs.existsSync(indexPath(path.join(home,'storage'))));
+  assert.equal(status.services[0].serviceId,'s');
+  assert.equal(status.directories[0].rootId,'r');
+  assert.equal(status.projects[0].usedBytes,1024000);
+  assert.equal(status.volumes[0].managedBytes,1024000);
+  assert.equal(status.entries[0].runId,'run');
+  assert.throws(()=>storageStatus(c,{rootId:'another'}),e=>e.bridgeCode==='STORAGE_OWNER');
+  const original=new DatabaseSync(legacy,{readOnly:true});
+  try{assert.equal(original.prepare('PRAGMA user_version').get().user_version,2);}finally{original.close();}
+  const folder=path.join(runtime,'client','screenshots','captures',id);
+  fs.mkdirSync(folder,{recursive:true});
+  const frame=path.join(folder,'frame-0000.png');
+  fs.writeFileSync(frame,'small');
+  assert.equal(storageStatus(c).projectUsedBytes,1024000);
+  assert.equal(storageStatus(c,{refresh:true}).projectUsedBytes,5);
+  fs.unlinkSync(frame);fs.rmdirSync(folder);
+  const gone=storageStatus(c,{refresh:true,details:true});
+  assert.equal(gone.projectUsedBytes,0);
+  assert.equal(gone.entries[0].state,'missing');
+  fs.mkdirSync(folder);fs.writeFileSync(frame,'restored');
+  assert.equal(storageStatus(c,{refresh:true}).projectUsedBytes,8);
+  assert.equal(store(layout(c),db=>db.prepare('SELECT count(*) n FROM refs').get().n),1);
+  assert.equal(hash(fs.readFileSync(legacy)),initial);
 });
 
 test('upstream per-directory managed items import only once and summaries still merge by node',async t=>{
@@ -226,7 +250,9 @@ test('a failed historical upgrade rolls back schema changes without invalidating
   const db=new DatabaseSync(file);
   db.exec("CREATE TABLE plans(id); INSERT INTO plans VALUES('untouched'); CREATE TABLE launching(root); CREATE TABLE audit(at); CREATE TABLE roots(id); PRAGMA user_version=2");
   db.close();
-  assert.throws(()=>storageStatus(c),/no such table: items/);
+  assert.throws(()=>storageStatus(c),/no such table: previous\.items/);
+  const empty=new DatabaseSync(indexPath(path.dirname(file)),{readOnly:true});
+  try{assert.equal(empty.prepare('PRAGMA user_version').get().user_version,0);}finally{empty.close();}
   const check=new DatabaseSync(file,{readOnly:true});
   try{
     assert.equal(check.prepare('PRAGMA user_version').get().user_version,2);
@@ -238,4 +264,129 @@ test('an independent config can query quota before first launch without creating
   const {home}=fixture(t),runtimeDir=path.join(home,'not-created');
   assert.equal(storageStatus({runtimeDir,projectId:'new-project'}).accountUsedBytes,0);
   assert.ok(!fs.existsSync(runtimeDir));
+});
+
+test('pre-reserved reports grow, fall back to a receipt under pressure, and release failed reservations',async t=>{
+  const {withReport}=await import('../scripts/storage/report.mjs');
+  const {c,policy}=fixture(t),dir=c.reportDir;
+  const result={name:'large',passed:true,steps:[{step:{tool:'mc_server_command'},result:{output:'x'.repeat(80000)},elapsedMs:3}]};
+  const run=f=>withReport(c,path.join(dir,f),'scenario',async()=>{
+    assert.equal(storageStatus(c).usage.reservedBytes,65536);
+    return result;
+  });
+  policy({limits:{projectMiB:65536/MiB,minFreeMiB:0}});
+  const receipt=await run('receipt.json');
+  assert.equal(receipt.reportWarning,'STORAGE_LIMIT');
+  const saved=JSON.parse(fs.readFileSync(receipt.reportPath,'utf8'));
+  assert.ok(saved.passed&&saved.reportTruncated);assert.equal(saved.steps[0].tool,'mc_server_command');
+  assert.equal(storageStatus(c).projectUsedBytes,fs.statSync(receipt.reportPath).size);
+  policy();
+  const full=await run('full.json');
+  assert.deepEqual(JSON.parse(fs.readFileSync(full.reportPath,'utf8')),result);
+  const before=storageStatus(c).projectUsedBytes;
+  await assert.rejects(withReport(c,path.join(dir,'not-written.json'),'motion',async()=>{throw Error('not dispatched');}),/not dispatched/);
+  assert.equal(storageStatus(c).projectUsedBytes,before);
+  assert.equal(storageStatus(c).usage.reservedBytes,0);
+  assert.equal(fs.existsSync(path.join(dir,'not-written.json')),false);
+  const lost=path.join(dir,'lost.json');
+  const dispatched=await withReport(c,lost,'scenario',async()=>{
+    fs.unlinkSync(lost);
+    return result;
+  });
+  assert.equal(dispatched.passed,true);
+  assert.equal(dispatched.reportWarning,'REPORT_WRITE_FAILED');
+  assert.equal(dispatched.reportPath,undefined);
+  assert.equal(storageStatus(c).usage.reservedBytes,0);
+});
+test('changing evidence directories on the same disk cannot release historical charges',async t=>{
+  const {DatabaseSync}=await import('node:sqlite');
+  const {home,c}=fixture(t);
+  const db=new DatabaseSync(path.join(home,'storage','index.sqlite'));
+  db.exec("PRAGMA user_version=2; CREATE TABLE roots(id,dir,service,project,volume,server,environment,type); CREATE TABLE items(id,root,rel,kind,run,bytes,reserved,created,finished); CREATE TABLE refs(item,holder)");
+  db.prepare("INSERT INTO roots VALUES('r',?,'original','p1',?,NULL,'local','runtime')").run(c.runtimeDir,String(stat(c.runtimeDir).dev));
+  db.exec("INSERT INTO items VALUES('old','r','reports/example.json','report','run',128,0,0,1),('old2','r','client/screenshots/captures/a/frame-0000.png','shot','run',1024,0,0,1)");
+  db.close();
+  // This runtime now uses the lab's separate evidence directory.
+  assert.equal(storageStatus(c,{refresh:true}).projectUsedBytes,1152);
+});
+test('legacy temporary eligibility requires an exact, unreferenced, unchanged batch at its original location',async t=>{
+  const {DatabaseSync}=await import('node:sqlite');
+  const {home,policy}=fixture(t),runtimeDir=path.join(home,'old-runtime'),c={runtimeDir,projectId:'old'};
+  const client=path.join(runtimeDir,'client'),root=path.join(client,'screenshots','captures');
+  fs.mkdirSync(root,{recursive:true});policy(expire);
+  fs.writeFileSync(path.join(client,'launch-state.json'),JSON.stringify({pid:2000000000,gameDir:client,startedAt:new Date().toISOString()}));
+  const db=new DatabaseSync(path.join(home,'storage','index.sqlite'));
+  db.exec("CREATE TABLE roots(id,dir,service,project,volume,server,environment,type,identity); CREATE TABLE items(id,root,rel,kind,run,bytes,reserved,created,finished,retention,state,provider,signature); CREATE TABLE refs(item,holder); PRAGMA user_version=2");
+  const s=stat(runtimeDir);
+  db.prepare("INSERT INTO roots VALUES('root',?,'service','old',?,NULL,'local','runtime',?)").run(runtimeDir,String(s.dev),identity(s));
+  function batch(){
+    const id=randomUUID(),dir=path.join(root,id),data='image';
+    fs.mkdirSync(dir);
+    const m={id,runId:'run',retention:'temp',storageVersion:1,terminal:true,state:'completed',inFlight:0,writeFailures:0,savedFrames:1,frames:[{file:'frame-0000.png'}]};
+    const raw=JSON.stringify(m,null,2);
+    fs.writeFileSync(path.join(dir,'manifest.json'),raw);fs.writeFileSync(path.join(dir,'frame-0000.png'),data);
+    const sig=hash(JSON.stringify([identity(stat(dir)),hash(JSON.stringify(m)),...fs.readdirSync(dir).sort().map(f=>[f,stamp(stat(path.join(dir,f)))])]));
+    db.prepare("INSERT INTO items VALUES(?,'root',?,'screenshot','run',?,0,0,1,'temp','ready','capture',?)").run(id,'client/screenshots/captures/'+id,data.length+raw.length,sig);
+    return id;
+  }
+  const valid=batch(),pinned=batch(),changed=batch(),kept=batch();
+  db.prepare('INSERT INTO refs VALUES(?,?)').run(pinned,'report');db.close();
+  fs.writeFileSync(path.join(root,changed,'frame-0000.png'),'edited');
+  assert.equal(planCleanup(c).planId,null);
+  retain(layout(c),{id:kept,action:'keep'});
+  const status=storageStatus(c,{refresh:true,details:true});
+  const byName=id=>status.entries.find(e=>e.name===id);
+  assert.equal(byName(valid).state,'ready');
+  assert.equal(byName(pinned).retention,'keep');
+  assert.equal(byName(kept).retention,'keep');
+  assert.equal(byName(changed).eligibleAt,null);
+  assert.deepEqual(planCleanup(c).entries.map(e=>e.id),[valid]);
+  assert.ok(fs.existsSync(path.join(root,pinned)));
+  const hold=storageStatus(c).projectUsedBytes;
+  fs.unlinkSync(path.join(root,changed,'frame-0000.png'));
+  fs.symlinkSync(path.join(root,valid),path.join(root,'unsafe'),process.platform==='win32'?'junction':'dir');
+  const partial=storageStatus(c,{refresh:true});
+  assert.ok(partial.inventory.skipped>0);
+  assert.equal(partial.projectUsedBytes,hold);
+});
+
+test('concurrent hosts import the old ledger once, share reservations and leave the old file unchanged',async t=>{
+  const {DatabaseSync}=await import('node:sqlite');
+  const {home,c,config,policy}=fixture(t),other=config('second'),legacy=path.join(home,'storage','index.sqlite');
+  policy({limits:{projectMiB:1,minFreeMiB:0}});
+  const db=new DatabaseSync(legacy);
+  db.exec("PRAGMA user_version=2; CREATE TABLE roots(id,dir,service,project,volume,server,environment,type); CREATE TABLE items(id,root,rel,kind,run,bytes,reserved,created,finished); CREATE TABLE refs(item,holder)");
+  db.prepare("INSERT INTO roots VALUES('r',?,'original','p1',?,NULL,'local','runtime')").run(c.runtimeDir,String(stat(c.runtimeDir).dev));
+  db.exec("INSERT INTO items VALUES('old','r','reports/legacy.json','report','run',131072,0,0,1)");
+  db.close();
+  const original=hash(fs.readFileSync(legacy));
+  const worker="import {layout} from './scripts/storage/db.mjs';import {reserve} from './scripts/storage/ledger.mjs';"+
+    "try{reserve(layout(JSON.parse(process.argv[1])),'reports',process.argv[2],'scenario',524288);console.log('ok')}catch(e){console.log(e.bridgeCode??e.message)}";
+  const start=(cfg,i)=>new Promise((resolve,reject)=>{
+    const proc=spawn(process.execPath,['--input-type=module','-e',worker,JSON.stringify(cfg),i+'.json'],{windowsHide:true,stdio:['ignore','pipe','pipe']});
+    let out='',err='';
+    proc.stdout.on('data',s=>out+=s);proc.stderr.on('data',s=>err+=s);
+    proc.once('error',reject);proc.once('close',code=>code?reject(Error(err)):resolve(out.trim()));
+  });
+  assert.deepEqual((await Promise.all([c,other,c,other].map(start))).sort(),['STORAGE_LIMIT','STORAGE_LIMIT','STORAGE_LIMIT','ok']);
+  assert.equal(storageStatus(c).projectUsedBytes,655360);
+  assert.equal(hash(fs.readFileSync(legacy)),original);
+  assert.equal(overall(layout(c)).integrity,'ok');
+});
+test('a 0.9.0 unified index can be cloned without reactivating cleanup plans',async t=>{
+  const {home,c}=fixture(t);
+  const original=layout(c),item=fake(c);
+  settle(original,item.name);
+  const before=storageStatus(c);
+  store(original,db=>db.prepare('INSERT INTO plans VALUES(?,?,?,?)').run('stale',original.service,Date.now()+10000,'{}'));
+  const isolated=path.join(home,'separate-ledger');
+  fs.mkdirSync(isolated);
+  fs.copyFileSync(indexPath(original.home),path.join(isolated,'index.sqlite'));
+  process.env.MCBRIDGE_STORAGE_DIR=isolated;
+  try{
+    const after=storageStatus(c);
+    assert.equal(after.projectUsedBytes,before.projectUsedBytes);
+    assert.equal(after.nodeId,before.nodeId);
+    assert.equal(store(layout(c),db=>db.prepare('SELECT count(*) n FROM plans').get().n),0);
+  }finally{process.env.MCBRIDGE_STORAGE_DIR=original.home;}
 });

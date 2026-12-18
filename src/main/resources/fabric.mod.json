@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "id": "minecraft_dev_bridge",
-  "version": "0.9.0",
+  "version": "0.9.1",
   "name": "Minecraft Dev Bridge",
   "description": "Loopback automation and framebuffer screenshots for a dedicated test client.",
   "environment": "client",

@@ -55,10 +55,19 @@ export async function rpc(c,op,args={},timeoutMs=18000) {
   const endpoint=c.runtimeDir+'\0'+c.clientPort;
   if(!safe&&verifiedClients.get(endpoint)!==token)
     requireProtocol(await rpc(c,'status',{fields:['pid']},Math.min(3000,timeoutMs)));
+  // Java filters status down to exactly the requested keys. A narrow read
+  // must still verify the endpoint before the next action or launch reuse.
+  if(op==='status'&&args.fields?.length&&!args.fields.includes('bridgeProtocol'))
+    args={...args,fields:[...args.fields,'bridgeProtocol']};
   timeoutMs=remaining(timeoutMs);
   const response=await fetch(`http://127.0.0.1:${c.clientPort}/rpc`,{method:'POST',headers:{Authorization:`Bearer ${token}`,'Content-Type':'application/json'},body:JSON.stringify({...args,op,bridgeProtocol,requestBudgetMs:Math.max(1,Math.min(15000,Math.ceil(timeoutMs)))}),signal:AbortSignal.timeout(Math.max(1,Math.ceil(timeoutMs)))});
   const data=await response.json();
-  if(!response.ok||!data.ok)throw fault(data.code??(response.status===504?'TIMEOUT':'CLIENT_RPC'),data.error||('Bridge HTTP '+response.status),data.hint);
+  if(!response.ok||!data.ok){
+    // Protocol 2 reports a job expiring on the game thread as HTTP 400.
+    // Expiry of a feedback poll says nothing about a command already sent.
+    const expired=response.status===400&&data.error==='Queued action expired without execution';
+    throw fault(data.code??(response.status===504||expired?'TIMEOUT':'CLIENT_RPC'),data.error||('Bridge HTTP '+response.status),data.hint);
+  }
   if(op==='status'||op==='pulse'){
     if(verifiedClients.size>64)verifiedClients.clear();
     if(data.bridgeProtocol===bridgeProtocol)verifiedClients.set(endpoint,token);

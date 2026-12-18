@@ -97,7 +97,8 @@ export function inspectBatch(ctx,item,{strict=false,folder=item.name,withHash=fa
     if(withHash&&item.kind==='shot'&&n.endsWith('.png')&&s.size<48n*BigInt(MiB))sha=hash(fs.readFileSync(file));
   }
   const signature=hash(JSON.stringify([identity(ds),hash(raw),stamps]));
-  return {dir,bytes,sha,signature,valid,files,m,stamps:byName,viewer:byName['index.html']??null};
+  const originalSignature=item.meta==='v2'?hash(JSON.stringify([identity(ds),hash(JSON.stringify(m)),...stamps])):signature;
+  return {dir,bytes,sha,signature,originalSignature,valid,files,m,stamps:byName,viewer:byName['index.html']??null};
 }
 export function settle(ctx,name,{refresh=false}={}) {
   const row=store(ctx,db=>find(db,ctx,'captures',name));
@@ -156,7 +157,7 @@ export function retain(ctx,{id,action}) {
   settle(ctx,id);
   return store(ctx,db=>{
     const item=find(db,ctx,'captures',id);
-    if(!item||item.state!=='ready'||!['keep','release'].includes(action))throw fault('CAPTURE_PROTECTED','Only settled managed captures can change retention');
+    if(!item||item.state!=='ready'&&!(item.state==='imported'&&action==='keep')||!['keep','release'].includes(action))throw fault('CAPTURE_PROTECTED','Only settled managed captures can change retention');
     if(action==='release'&&item.retention!=='temp')throw fault('CAPTURE_PROTECTED','Protected evidence cannot be released');
     if(action==='keep')db.prepare("UPDATE objects SET retention='keep',released=NULL WHERE id=?").run(item.id);
     else db.prepare('UPDATE objects SET released=coalesce(released,?) WHERE id=?').run(Date.now(),item.id);

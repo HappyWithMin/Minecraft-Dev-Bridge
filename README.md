@@ -83,7 +83,7 @@ node scripts/project.mjs show "<项目绝对路径>"
 
 MCP 名称可能带插件前缀。最常用的是 `mc_launch`、`mc_status`、`mc_server_command`、`mc_key`、`mc_mouse`、`mc_text`、`mc_input`、`mc_screenshot`、`mc_run_scenario`、`mc_shutdown`。截图也能通过 `view_image` 打开返回的本地路径。
 
-只需连接与界面状态时用 `mc_status {"brief":true}`。可用 `fields` 限定要读的字段，`compact:true` 跳过空槽。场景可指定 `detail:"full"` 或 `detail:"summary"`，完整记录保存在 `reportPath`。带 `projectId` 且没有 `projectRoot` 的独立配置默认返回完整记录，其余默认返回摘要。
+只需连接与界面状态时用 `mc_status {"brief":true}`。可用 `fields` 限定要读的字段，`compact:true` 跳过空槽。场景可指定 `detail:"full"` 或 `detail:"summary"`，报告保存在 `reportPath`。若配额只够保存执行摘要，会返回 `reportTruncated:true`。带 `projectId` 且没有 `projectRoot` 的独立配置默认返回完整记录，其余默认返回摘要。
 
 在 Bridge 安装目录运行 CLI 时，先把参数和项目路径写入 UTF-8 JSON 文件。以下为单次右 Shift 的调用，项目需已绑定且客户端已启动。
 

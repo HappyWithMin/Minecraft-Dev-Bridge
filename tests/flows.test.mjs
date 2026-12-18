@@ -135,6 +135,9 @@ test('console-only runs do not stop a nonexistent client and report the first re
   assert.equal(sent,18);
   await assert.rejects(withDeadline(Date.now()-1,()=>rcon({port,password:'test'},'list')),e=>e.bridgeCode==='SCENARIO_TIMEOUT');
   assert.equal(sent,18);
+  fs.writeFileSync(path.join(serverDir,'storage','policy.json'),JSON.stringify({limits:{projectMiB:0,minFreeMiB:0}}));
+  await assert.rejects(run(['list']),e=>e.bridgeCode==='STORAGE_LIMIT');
+  assert.equal(sent,18,'must reject before dispatch if the report cannot be reserved');
 });
 test('MCP text and structured tool results agree',async()=>{
   const r=await content('mc_run_scenario',{validateOnly:true,name:'check',steps:[{waitMs:0}]});

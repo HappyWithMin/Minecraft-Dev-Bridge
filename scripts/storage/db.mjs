@@ -12,6 +12,8 @@ export const MiB=1024**2;
 export const hash=b=>createHash('sha256').update(b).digest('hex');
 const key=f=>process.platform==='win32'?f.toLowerCase():f;
 export const storageHome=()=>path.resolve(process.env.MCBRIDGE_STORAGE_DIR||path.join(os.homedir(),'.minecraft-dev-bridge','storage'));
+export const indexPath=home=>path.join(home,'index-v3.sqlite');
+const previousIndex=home=>path.join(home,'index.sqlite');
 const serviceKey=runtime=>'s-'+hash(key(runtime)).slice(0,24);
 export const stat=f=>fs.lstatSync(f,{bigint:true,throwIfNoEntry:false});
 export const identity=s=>String(s.dev)+':'+s.ino;
@@ -169,7 +171,7 @@ export function layout(c) {
   const binding=c.serviceId==null?null:label(c.serviceId);
   const detected=c.projectId??detectProject([c.projectRoot,runtime,c.serverDir,c.configDir],p);
   let known;
-  if(!c.projectId&&stat(path.join(home,'index.sqlite')))known=store({home},db=>{
+  if(!c.projectId&&(stat(indexPath(home))||stat(previousIndex(home))))known=store({home},db=>{
     const row=db.prepare("SELECT project FROM services WHERE (service=? OR binding=?) AND project!='unassigned' ORDER BY service=? DESC LIMIT 1").get(service,binding,service);
     if(row||detected||!server)return row?.project;
     return db.prepare("SELECT min(project) project FROM services WHERE server=? AND project!='unassigned' HAVING count(DISTINCT project)=1").get(server)?.project;
@@ -178,14 +180,21 @@ export function layout(c) {
   p.limits={...p.limits,...p.projects[project]};
   const dirs={captures,reports,backups:path.join(runtime,'backups'),downloads:path.join(runtime,'client','downloads')};
   if(c.serverDir)dirs.staged=path.join(c.serverDir,'plugins','update');
-  const previous=path.join(shared?lab:runtime,'storage','index.sqlite');
+  const previous=previousIndex(path.join(shared?lab:runtime,'storage'));
   return {runtime,dirs,home,previous,project,service,binding,server,owner,environment:c.environment??(shared?'shared':'local'),shared:Boolean(shared),policy:p};
 }
 export const rootId=ctx=>'r-'+hash(key(ctx.runtime)).slice(0,24);
 export function verifyScope(ctx,c,args){
   const scope={projectId:ctx.project,serviceId:ctx.service,rootId:rootId(ctx),environment:c.environment??(ctx.shared?'shared':'local')};
-  for(const [key,value] of Object.entries(scope))if(args[key]!==undefined&&args[key]!==value)
+  // Old identifiers may identify the selected binding, never select another runtime.
+  let previous;
+  for(const [key,value] of Object.entries(scope))if(args[key]!==undefined&&args[key]!==value){
+    if(key==='serviceId'||key==='rootId'){
+      previous??=store(ctx,db=>db.prepare('SELECT binding serviceId,legacyRoot rootId FROM services WHERE service=?').get(ctx.service));
+      if(previous[key]===args[key])continue;
+    }
     throw fault('STORAGE_OWNER','Storage '+key+' does not match this client','先通过 project 和 player 选择实例，再使用该实例返回的标识。');
+  }
   return scope;
 }
 export function currentRun(ctx){
@@ -200,7 +209,7 @@ export function currentRun(ctx){
 const schema=`
 CREATE TABLE IF NOT EXISTS lab_meta(version INTEGER PRIMARY KEY, created INTEGER NOT NULL);
 INSERT OR IGNORE INTO lab_meta VALUES(1,unixepoch()*1000);
-CREATE TABLE IF NOT EXISTS services(service TEXT PRIMARY KEY,project TEXT NOT NULL,owner TEXT NOT NULL,runtime TEXT UNIQUE NOT NULL,dirs TEXT NOT NULL,lastScan INTEGER,binding TEXT,server TEXT,environment TEXT);
+CREATE TABLE IF NOT EXISTS services(service TEXT PRIMARY KEY,project TEXT NOT NULL,owner TEXT NOT NULL,runtime TEXT UNIQUE NOT NULL,dirs TEXT NOT NULL,lastScan INTEGER,binding TEXT,server TEXT,environment TEXT,legacyRoot TEXT);
 CREATE INDEX IF NOT EXISTS idx_scope ON services(project);
 CREATE TABLE IF NOT EXISTS objects(id TEXT PRIMARY KEY, service TEXT NOT NULL REFERENCES services(service),area TEXT NOT NULL,name TEXT NOT NULL,kind TEXT NOT NULL,
  run TEXT NOT NULL,volume TEXT NOT NULL,retention TEXT NOT NULL,state TEXT NOT NULL,bytes INTEGER NOT NULL DEFAULT 0,reserved INTEGER NOT NULL DEFAULT 0,
@@ -220,20 +229,20 @@ PRAGMA user_version=3;
 const require=createRequire(import.meta.url);
 export function store(ctx,fn) {
   assertDir(ctx.home,true);
-  const file=path.join(ctx.home,'index.sqlite');
+  const file=indexPath(ctx.home),previous=previousIndex(ctx.home);
   for(const suffix of ['','-wal','-shm','-journal'])if(stat(file+suffix))regular(file+suffix);
   const {DatabaseSync}=require('node:sqlite');
   const db=new DatabaseSync(file);
   try {
-    db.exec('PRAGMA busy_timeout=5000;PRAGMA foreign_keys=ON;');
+    db.exec('PRAGMA busy_timeout=15000;PRAGMA foreign_keys=ON;PRAGMA trusted_schema=OFF;');
     if(db.prepare('PRAGMA journal_mode').get().journal_mode!=='wal'&&db.prepare('PRAGMA journal_mode=WAL').get().journal_mode!=='wal')
       throw Error('WAL unavailable on this volume');
     db.exec('PRAGMA synchronous=NORMAL;PRAGMA wal_autocheckpoint=256');
-    migrate(db,file,schema,{serviceKey,detectProject:dirs=>detectProject(dirs,policy(ctx.home))});
+    migrate(db,previous,schema,{serviceKey,detectProject:dirs=>detectProject(dirs,policy(ctx.home)),regular,stat});
     if(db.prepare('SELECT version FROM lab_meta').get()?.version!==1)throw Error('Unsupported lab storage schema');
     if(ctx.service){
       const first=register(db,ctx);
-      if(first&&ctx.previous&&key(ctx.previous)!==key(file)&&stat(ctx.previous)){
+      if(first&&ctx.previous&&key(ctx.previous)!==key(previous)&&stat(ctx.previous)){
         assertDir(path.dirname(ctx.previous));regular(ctx.previous);
         importLabService(db,ctx,DatabaseSync);
       }
@@ -248,6 +257,8 @@ export function store(ctx,fn) {
 function register(db,ctx){
   const old=db.prepare('SELECT * FROM services WHERE service=?').get(ctx.service);
   const dirs=JSON.stringify(ctx.dirs);
+  if(ctx.binding&&db.prepare("SELECT 1 FROM services WHERE binding=? AND project NOT IN (?,'unassigned') LIMIT 1").get(ctx.binding,ctx.project))
+    throw fault('STORAGE_OWNER','This service already belongs to a different project');
   if(!old){
     db.prepare('INSERT INTO services(service,project,owner,runtime,dirs,binding,server,environment) VALUES(?,?,?,?,?,?,?,?)')
       .run(ctx.service,ctx.project,ctx.owner,ctx.runtime,dirs,ctx.binding,ctx.server,ctx.environment);

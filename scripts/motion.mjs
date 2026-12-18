@@ -1,5 +1,5 @@
 import path from 'node:path';
-import fs from 'node:fs';
+import {withReport} from './storage/report.mjs';
 import {randomUUID} from 'node:crypto';
 import {rpc} from './client.mjs';
 import {writeProtected} from './storage/ledger.mjs';
@@ -44,14 +44,13 @@ export function validateMotion(name,args) {
 
 export async function runMotion(c,name,args) {
   const dir=c.reportDir??path.join(c.runtimeDir,'reports');
-  fs.mkdirSync(dir,{recursive:true});
   const {detail,label,viewer,...plan}=args;
   const startedAt=new Date().toISOString();
   const reportPath=path.join(dir,evidenceStamp()+'-motion-'+evidenceLabel(label,name==='mc_motion'?'input':'parkour')+'-'+randomUUID().slice(0,8)+'.json');
-  const result=await rpc(c,name.slice(3),plan);
-  const {trace,...summary}=result;
-  const report={...summary,ok:summary.passed,startedAt,finishedAt:new Date().toISOString(),reportPath,tool:name,plan};
-  writeProtected(c,'reports',reportPath,'motion',JSON.stringify({...report,trace}));
+  const {trace,...report}=await withReport(c,reportPath,'motion',async()=>{
+    const result=await rpc(c,name.slice(3),plan);
+    return {...result,ok:result.passed,startedAt,finishedAt:new Date().toISOString(),reportPath,tool:name,plan};
+  });
   if(viewer) {
     const html=reportPath.slice(0,-5)+'.html';
     try {writeProtected(c,'reports',html,'viewer',trajectoryViewer({...report,trace}));report.viewerPath=html;}

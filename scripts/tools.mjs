@@ -12,6 +12,7 @@ import { normalizeCommand, checkOutput, clientCommand } from './commands.mjs';
 import { motionDefinitions, validateMotion, runMotion } from './motion.mjs';
 import { audit } from './audit.mjs';
 import {layout} from './storage/db.mjs';
+import {withReport} from './storage/report.mjs';
 import {capture,retain,writeProtected} from './storage/ledger.mjs';
 import {storageStatus,runSummary,packBudget} from './storage/catalog.mjs';
 import {planCleanup,executeCleanup,withLaunch} from './storage/cleanup.mjs';
@@ -163,7 +164,8 @@ export function scenarioSummary(report,inputSteps=[]) {
   // failedStep is the index of the step that threw; it is not in report.steps, so read it from the input.
   const failed=Number.isInteger(report.failedStep)?inputSteps[report.failedStep]??null:null;
   return {name:report.name,passed:report.passed,error:report.error,failedStep:report.failedStep,failedStepInput:failed,stopError:report.stopError,captureError:report.captureError,
-    failure:report.failure,steps,captures,startedAt:report.startedAt,finishedAt:report.finishedAt,reportPath:report.reportPath};
+    failure:report.failure,steps,captures,startedAt:report.startedAt,finishedAt:report.finishedAt,reportPath:report.reportPath,
+    reportTruncated:report.reportTruncated,reportWarning:report.reportWarning,reportError:report.reportError};
 }
 function checkAssertionShape(a) {
   if(!a||typeof a.path!=='string'||!a.path||a.path.split('.').some(k=>!k)||!['equals','min','max','contains','matches'].some(k=>Object.hasOwn(a,k)))
@@ -444,6 +446,11 @@ export function captureFailure(state) {
   return null;
 }
 async function scenario(c,{name,steps,player}) {
+  const dir=c.reportDir??path.join(c.runtimeDir,'reports');
+  const file=path.join(dir,evidenceStamp()+'-scenario-'+evidenceLabel(name)+'-'+crypto.randomUUID().slice(0,8)+'.json');
+  return withReport(c,file,'scenario',()=>runSteps(c,name,steps,player));
+}
+async function runSteps(c,name,steps,player){
   const participants=new Map(),release=new Map(),deadline=Date.now()+150000;
   const clients=steps.map(step=>{
     if(step.tool&&!PLAYER_TOOLS.has(step.tool))return c;
@@ -516,10 +523,7 @@ async function scenario(c,{name,steps,player}) {
     if(report.captureError)report.failure??={code:'CAPTURE_FAILED',message:report.captureError};
   }
   report.finishedAt=new Date().toISOString();
-  const dir=c.reportDir ?? path.join(c.runtimeDir,'reports');fs.mkdirSync(dir,{recursive:true});
-  const file=path.join(dir,evidenceStamp(new Date(report.startedAt))+'-scenario-'+evidenceLabel(report.name)+'-'+crypto.randomUUID().slice(0,8)+'.json');
-  writeProtected(c,'reports',file,'scenario',JSON.stringify(report,null,2));
-  return {...report,reportPath:file};
+  return report;
 }
 export async function content(name,args) {
   const result=await execute(name,args);

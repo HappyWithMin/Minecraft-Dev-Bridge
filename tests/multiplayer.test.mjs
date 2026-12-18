@@ -33,7 +33,10 @@ async function mock(t,base,name,cb){
       const data=JSON.parse(raw);
       const out=cb(data)??{ok:true,pid:process.pid,connected:true};
       if(!out.ok)res.statusCode=400;
-      res.end(JSON.stringify({bridgeProtocol:2,...out}));
+      const payload={bridgeProtocol:2,...out};
+      if(data.op==='status'&&data.fields?.length&&out.ok)
+        for(const key of Object.keys(payload))if(key!=='ok'&&!data.fields.includes(key))delete payload[key];
+      res.end(JSON.stringify(payload));
     });
   });
   const port=await listen(server);
@@ -107,6 +110,26 @@ test('player names and paths cannot alias the main identity or follow junctions'
   const dir=path.join(c.runtimeDir,'players');fs.mkdirSync(dir);
   fs.symlinkSync(c.runtimeDir,path.join(dir,'Guest'),process.platform==='win32'?'junction':'dir');
   assert.throws(()=>playerConfig(c,'Guest'),/link/);
+});
+test('a queued feedback timeout never replays or invalidates a sent command',async t=>{
+  const c=fixture(t),calls=[];
+  let expired='feedback';
+  await mock(t,c,c.username,({op})=>{
+    if(op==='status')return;
+    calls.push(op);
+    if(op===expired)return {ok:false,error:'Queued action expired without execution'};
+    if(op==='command')return {ok:true,cursor:7,session:'session',tick:100};
+    return {ok:false,error:'Client restarted during feedback'};
+  });
+  use(t,c);
+  const send=extra=>execute('mc_client_command',{command:'probegui',timeoutMs:1000,...extra});
+  assert.equal((await send()).outcome,'sent');
+  await assert.rejects(send({expect:'opened'}),e=>e.bridgeCode==='COMMAND_EXPECTATION');
+  expired='command';
+  await assert.rejects(send(),e=>e.bridgeCode==='TIMEOUT');
+  expired=null;
+  await assert.rejects(send(),e=>e.bridgeCode==='CLIENT_RPC');
+  assert.deepEqual(calls,['command','feedback','command','feedback','command','command','feedback']);
 });
 test('late feedback cannot match, cancellation is honored and no command is replayed',async()=>{
   let calls=0;
@@ -193,4 +216,14 @@ test('a legacy client can be inspected and stopped but receives no incompatible 
   assert.deepEqual(calls,['status']);
   await execute('mc_stop',{},c);
   assert.deepEqual(calls,['status','stop']);
+});
+test('field-filtered status preserves protocol verification for the first and following actions',async t=>{
+  const c=fixture(t),calls=[];
+  await mock(t,c,c.username,d=>{calls.push(d.op);});
+  await execute('mc_turn',{yaw:10,pitch:0,durationMs:50},c);
+  const state=await execute('mc_status',{fields:['connected']},c);
+  assert.equal(state.connected,true);
+  assert.equal(state.bridgeProtocol,undefined);
+  await execute('mc_events',{limit:200},c);
+  assert.deepEqual(calls,['status','turn','status','events']);
 });

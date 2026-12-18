@@ -2,15 +2,51 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {randomUUID} from 'node:crypto';
 import {assertDir,layout,verifyScope,store,stamp,identity,stat,hash,currentRun,MiB,storageHome,policy} from './db.mjs';
-import {budget,expiry,reconcile,validCapture} from './ledger.mjs';
+import {budget,expiry,inspectBatch,reconcile,validCapture} from './ledger.mjs';
+
+// Only a complete scan of the original location can reduce an imported charge.
+// Keep missing rows as protected history: a restored file becomes billable again.
+function importedChanges(ctx,items,scanned,historical){
+  const found=new Map(historical.map(([,area,name,,volume,bytes])=>[area+'/'+name,{volume,bytes}]));
+  const changes=[];
+  for(const row of items){
+    if(scanned.get(row.area)!==row.volume||row.reserved)continue;
+    const sample=found.get(row.area+'/'+row.name);
+    if(sample&&sample.volume!==row.volume)continue;
+    let state=sample?'imported':'missing',signature=row.signature;
+    if(sample&&row.area==='captures'&&row.retention==='temp'&&validCapture.test(row.name)){
+      try{
+        const snap=inspectBatch(ctx,row,{strict:true});
+        if(snap.originalSignature===row.signature&&snap.bytes===sample.bytes){
+          state='ready';signature=snap.signature;
+        }
+      }catch{/* Unknown or changed evidence stays protected. */}
+    }
+    const bytes=sample?.bytes??0;
+    if(state!==row.state||bytes!==row.bytes)changes.push([state,bytes,signature,row.id,row.state,row.retention]);
+  }
+  return changes;
+}
 
 // Explicit inventory only. Ordinary status, input and capture polling never walk the laboratory.
 export function refresh(ctx) {
   reconcile(ctx);
   const start=Date.now();
-  const previous=store(ctx,db=>db.prepare('SELECT area,name,signature,sha FROM physical WHERE service=?').all(ctx.service));
+  const {previous,imported,origin}=store(ctx,db=>{
+    const {legacyRoot}=db.prepare('SELECT legacyRoot FROM services WHERE service=?').get(ctx.service);
+    return {
+      previous:db.prepare('SELECT area,name,signature,sha FROM physical WHERE service=?').all(ctx.service),
+      imported:db.prepare("SELECT * FROM objects WHERE service=? AND state IN ('imported','missing')").all(ctx.service),
+      origin:legacyRoot?db.prepare('SELECT * FROM roots WHERE id=?').get(legacyRoot):null
+    };
+  });
+  if(origin){
+    const original=assertDir(origin.dir);
+    if(origin.identity&&identity(original)!==origin.identity||String(original.dev)!==origin.volume)
+      throw Error('Historical storage root changed; refusing to adjust charges');
+  }
   const old=new Map(previous.map(f=>[f.area+'/'+f.name,f]));
-  const measured=[],historical=[];
+  const measured=[],historical=[],scanned=new Map();
   let skipped=0,rehashed=0;
   const roots={...ctx.dirs,clientLogs:path.join(ctx.runtime,'client','logs')};
   if(ctx.shared&&!ctx.player){
@@ -18,8 +54,16 @@ export function refresh(ctx) {
     roots.serverLogs=path.join(path.dirname(ctx.runtime),'server','logs');
   }
   for(const [area,root] of Object.entries(roots)){
-    if(!stat(root))continue;
-    assertDir(root);
+    if(!stat(root)){
+      // Do not infer deletion from an unavailable external evidence volume.
+      if(imported.length&&root.startsWith(ctx.runtime+path.sep)&&stat(ctx.runtime)){
+        let parent=path.dirname(root);
+        while(parent!==ctx.runtime&&!stat(parent))parent=path.dirname(parent);
+        scanned.set(area,String(assertDir(parent).dev));
+      }
+      continue;
+    }
+    const dirInfo=assertDir(root),before=skipped;
     const visit=(dir,rel='',depth=0)=>{
       if(depth>10){skipped++;return 0;}
       let size=0;
@@ -49,13 +93,24 @@ export function refresh(ctx) {
       return size;
     };
     visit(root);
+    if(before===skipped)scanned.set(area,String(dirInfo.dev));
   }
+  // A replacement evidence directory on the same disk tells us nothing about
+  // v1/v2 files under the old runtime. Leave their charges and protection intact.
+  if(origin){
+    if(path.relative(path.join(ctx.runtime,'client','screenshots','captures'),roots.captures))scanned.delete('captures');
+    if(path.relative(path.join(ctx.runtime,'reports'),roots.reports))scanned.delete('reports');
+  }
+  const changes=importedChanges(ctx,imported,scanned,historical);
   return store(ctx,db=>{
     const prior=db.prepare('SELECT lastScan FROM services WHERE service=?').get(ctx.service);
     if(prior.lastScan>start)throw Error('Newer inventory already committed');
     db.prepare('DELETE FROM physical WHERE service=?').run(ctx.service);
     const put=db.prepare('INSERT INTO physical VALUES(?,?,?,?,?,?,?,?)');
     for(const row of measured)put.run(...row);
+    const adjust=db.prepare("UPDATE objects SET state=?,bytes=?,signature=? WHERE id=? AND state=? AND retention=?");
+    let adjusted=0;
+    for(const row of changes)adjusted+=adjust.run(...row).changes;
     const insert=db.prepare("INSERT INTO objects(id,service,area,name,kind,run,volume,retention,state,bytes,created,finished,signature) VALUES(?,?,?,?,?,'legacy',?,'keep','legacy',?,?,?,?) ON CONFLICT(service,area,name) DO UPDATE SET bytes=excluded.bytes,signature=excluded.signature WHERE objects.state='legacy'");
     const names=new Set();
     for(const [service,area,name,kind,volume,bytes,mtime,signature] of historical){
@@ -64,11 +119,11 @@ export function refresh(ctx) {
     }
     const remove=db.prepare("DELETE FROM objects WHERE id=? AND state!='pending'");
     for(const r of db.prepare('SELECT id,area,name,state,created FROM objects WHERE service=?').all(ctx.service)){
-      if(r.created>=start||r.state==='pending'||r.state==='imported'||names.has(r.area+'/'+r.name))continue;
+      if(r.created>=start||['pending','imported','missing'].includes(r.state)||names.has(r.area+'/'+r.name))continue;
       if(roots[r.area]&&!stat(path.join(roots[r.area],r.name)))remove.run(r.id);
     }
     db.prepare('UPDATE services SET lastScan=? WHERE service=?').run(Date.now(),ctx.service);
-    return {files:measured.length,skipped,rehashed};
+    return {files:measured.length,skipped,rehashed,adjusted};
   });
 }
 export function storageStatus(c,args={}){
@@ -86,7 +141,7 @@ export function storageStatus(c,args={}){
     while(!stat(volumePath)&&path.dirname(volumePath)!==volumePath)volumePath=path.dirname(volumePath);
     const b=budget(db,ctx,volumePath);
     const usage=db.prepare("SELECT count(*) items,coalesce(sum(CASE WHEN state='legacy' THEN bytes ELSE 0 END),0) legacyBytes,coalesce(sum(CASE WHEN state!='legacy' THEN bytes ELSE 0 END),0) managedBytes,coalesce(sum(reserved),0) reservedBytes,coalesce(sum(CASE WHEN retention='keep' OR state NOT IN ('ready','pending') THEN bytes ELSE 0 END),0) protectedBytes,coalesce(sum(CASE WHEN retention='temp' AND state='ready' THEN bytes ELSE 0 END),0) temporaryBytes FROM objects WHERE "+filter).get(...values);
-    const lastScan=db.prepare('SELECT lastScan FROM services WHERE service=?').get(ctx.service).lastScan;
+    const {lastScan,binding,legacyRoot}=db.prepare('SELECT lastScan,binding,legacyRoot FROM services WHERE service=?').get(ctx.service);
     const physical=db.prepare('SELECT coalesce(sum(bytes),0) bytes FROM (SELECT max(bytes) bytes FROM physical WHERE service=? GROUP BY physicalId)').get(ctx.service).bytes;
     const dup=db.prepare('SELECT coalesce(sum(n),0) n FROM (SELECT count(*)-1 n FROM physical WHERE service=? AND sha IS NOT NULL GROUP BY sha)').get(ctx.service).n;
     const {limits,used}=b,{cleanupMode}=ctx.policy;
@@ -96,9 +151,24 @@ export function storageStatus(c,args={}){
       sharedUsedBytes:used.shared,sharedLimitBytes:limits.sharedMiB*MiB,sharedRemainingBytes:limits.sharedMiB*MiB-used.shared,
       projectLimitBytes:limits.projectMiB*MiB,remaining:b.remaining,availableBytes:b.available,freeBytes:b.free,warnings:b.warnings,
       inventory:lastScan?{asOf:lastScan,physicalBytes:physical,duplicateShots:dup,...scanned}:null};
+    // Keep the v2 array and entry names without granting access to other bindings.
+    const projectId=scope.projectId,serviceId=binding??scope.serviceId,rootId=legacyRoot??scope.rootId;
+    result.nodeId=db.prepare('SELECT node FROM meta').get().node;
+    result.asOf=Date.now();
+    result.errors=[];
+    result.projects=[{...usage,projectId,limitBytes:result.projectLimitBytes,usedBytes:used.project,
+      remainingBytes:b.remaining.project,overLimitBytes:Math.max(0,-b.remaining.project)}];
+    result.services=[{...usage,serviceId,projectId}];
+    result.volumes=db.prepare("SELECT volume,count(*) items,sum(CASE WHEN state!='legacy' THEN bytes ELSE 0 END) managedBytes,sum(reserved) reservedBytes FROM objects WHERE "+filter+" GROUP BY volume").all(...values);
+    if(!result.volumes.length&&!args.volume)result.volumes.push({volume:b.volume,items:0,managedBytes:0,reservedBytes:0});
+    for(const v of result.volumes)if(v.volume===b.volume)Object.assign(v,{usedBytes:used.volume,limitBytes:result.volumeLimitBytes,freeBytes:b.free});
+    result.directories=[{projectId,serviceId,rootId,environment:scope.environment,volume:b.volume,path:ctx.runtime,usage,
+      budget:{limits,remaining:b.remaining,freeBytes:b.free,availableBytes:b.available,warnings:b.warnings},inventory:result.inventory}];
     if(details){
-      const rows=db.prepare('SELECT name,area,kind,run,volume,state,bytes,reserved,retention,finished,released FROM objects WHERE '+filter+' ORDER BY created DESC,id LIMIT ? OFFSET ?').all(...values,limit+1,offset);
-      result.entries=rows.slice(0,limit).map(r=>({...r,eligibleAt:expiry(r,ctx.policy)}));
+      const rows=db.prepare('SELECT id,name,area,kind,run,volume,state,bytes,reserved,retention,finished,released FROM objects WHERE '+filter+' ORDER BY created DESC,id LIMIT ? OFFSET ?').all(...values,limit+1,offset);
+      result.entries=rows.slice(0,limit).map(r=>({...r,eligibleAt:expiry(r,ctx.policy),rootId,projectId,serviceId,
+        player:ctx.player??c.username,runId:r.run,reservedBytes:r.reserved,finishedAt:r.finished,
+        relativePath:ctx.dirs[r.area]?path.relative(c.base?.runtimeDir??ctx.runtime,path.join(ctx.dirs[r.area],r.name)).split(path.sep).join('/'):undefined}));
       result.nextOffset=rows.length>limit?offset+limit:null;
     }
     return result;
