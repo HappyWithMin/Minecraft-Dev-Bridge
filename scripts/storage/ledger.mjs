@@ -1,199 +1,180 @@
+// Project-wide reservations and settlement adapted to separate lab evidence roots (upstream 0.8.0, MIT).
 import fs from 'node:fs';
 import path from 'node:path';
 import {randomUUID} from 'node:crypto';
-import {assertRoot,canonical,effective,freeBytes,key,label,live,MiB,readPolicy,rootRow,store,uuid} from './db.mjs';
-import {capturePath,clientOf,clientRel,inspectBatch,launchInfo,readJson,regular,safePath,signature} from './files.mjs';
+import {assertDir,currentRun,rootId,hash,identity,layout,MiB,physicalFree,regular,stamp,stat,store} from './db.mjs';
+import {fault} from '../diagnostics.mjs';
+import {checkPid} from '../windows.mjs';
+import {evidenceStamp} from '../testlab.mjs';
 
-export const rootById=(db,id)=>db.prepare('SELECT * FROM roots WHERE id=?').get(id);
-export function findRoot(db,c) {
-  const dir=(c.base??c).runtimeDir;
-  if(!fs.existsSync(dir))return;
-  return db.prepare('SELECT * FROM roots WHERE rootKey=?').get(key(canonical(dir)));
+export const validCapture=/^(?:\d{8}-\d{6}-(?:clip|shot)(?:-[A-Za-z0-9_-]{1,40})?-[a-f0-9]{8}|[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})$/;
+const nameOK=n=>typeof n==='string'&&n!=='.'&&n!=='..'&&n!=='__proto__'&&!/[\\/:*?"<>|\0]|[. ]$/.test(n)&&n.length>0;
+export function locate(ctx,area,name,create=false){
+  if(!Object.hasOwn(ctx.dirs,area)||!nameOK(name))throw fault('STORAGE_PATH','Invalid storage location');
+  const dir=ctx.dirs[area];
+  assertDir(dir,create);
+  return path.join(dir,name);
 }
-export function register(c) {
-  const base=c.base??c;
-  fs.mkdirSync(base.runtimeDir,{recursive:true});
-  return store(db=>rootRow(db,base));
+const find=(db,ctx,area,name)=>db.prepare('SELECT * FROM objects WHERE service=? AND area=? AND name=?').get(ctx.service,area,name);
+const alive=pid=>checkPid(pid)!=='gone';
+
+export function budget(db,ctx,dir) {
+  const volume=String(fs.statSync(dir,{bigint:true}).dev);
+  const q=db.prepare("SELECT coalesce(sum(o.bytes+o.reserved),0) total,coalesce(sum(CASE WHEN s.project=? THEN o.bytes+o.reserved ELSE 0 END),0) project,coalesce(sum(CASE WHEN o.volume=? THEN o.bytes+o.reserved ELSE 0 END),0) vol,coalesce(sum(CASE WHEN o.volume=? THEN o.reserved ELSE 0 END),0) held FROM objects o JOIN services s ON s.service=o.service WHERE o.state!='legacy'").get(ctx.project,volume,volume);
+  const free=physicalFree(dir),limits=ctx.policy.limits;
+  const remaining={account:Math.floor(limits.accountMiB*MiB)-q.total,project:Math.floor(limits.projectMiB*MiB)-q.project,volume:Math.floor(limits.volumeMiB*MiB)-q.vol,disk:free-Math.ceil(limits.minFreeMiB*MiB)-q.held};
+  const warnings=free<limits.warnFreeMiB*MiB?['LOW_DISK_SPACE']:[];
+  for(const k of ['account','project','volume'])if(remaining[k]<=limits[k+'MiB']*MiB*(1-limits.warnAtPercent/100))warnings.push(k.toUpperCase()+'_QUOTA');
+  return {volume,free,remaining,warnings,available:Math.max(0,Math.min(...Object.values(remaining)))};
 }
-// A project shares one balance across all services, players and volumes.
-export function usageIndex(db){
-  const volumes=new Map(),projects=new Map();
-  let account=0;
-  const rows=db.prepare(`SELECT r.project,r.volume,sum(i.bytes+i.reserved) used,sum(i.reserved) held
-    FROM items i JOIN roots r ON r.id=i.root GROUP BY r.project,r.volume`);
-  for(const row of rows.iterate()){
-    const volume=volumes.get(row.volume)??{used:0,held:0};
-    volume.used+=row.used;volume.held+=row.held;
-    volumes.set(row.volume,volume);
-    projects.set(row.project,(projects.get(row.project)??0)+row.used);
-    account+=row.used;
+export function reserve(ctx,area,name,kind,bytes,{retention='keep',runId,requestId}={}) {
+  if(!Number.isSafeInteger(bytes)||bytes<=0||!['temp','keep'].includes(retention)||retention==='temp'&&area!=='captures')throw Error('Invalid reservation');
+  if(area==='captures'&&!validCapture.test(name))throw Error('Invalid capture id');
+  const file=locate(ctx,area,name,true),dir=path.dirname(file),run=runId??currentRun(ctx)?.runId??randomUUID();
+  return store(ctx,db=>{
+    const old=find(db,ctx,area,name);
+    if(old&&requestId&&old.id===requestId&&old.state==='pending'&&old.reserved===bytes&&old.retention===retention&&old.kind===kind)return old;
+    if(old||stat(file))throw fault('STORAGE_COLLISION','Storage target already exists');
+    const b=budget(db,ctx,dir);
+    if(bytes>b.available)throw fault('STORAGE_LIMIT','Insufficient project quota or disk space','用 mc_storage_status 查余额，主动降低采集规模或预览可回收内容。',{need:bytes,available:b.available,shortfall:bytes-b.available,scopes:Object.keys(b.remaining).filter(k=>b.remaining[k]<bytes)});
+    const id=requestId??randomUUID();
+    db.prepare("INSERT INTO objects(id,service,area,name,kind,run,volume,retention,state,reserved,created,writer) VALUES(?,?,?,?,?,?,?,?,'pending',?,?,?)")
+      .run(id,ctx.service,area,name,kind,run,b.volume,retention,bytes,Date.now(),process.pid);
+    return {...find(db,ctx,area,name),warnings:b.warnings};
+  });
+}
+
+export function inspectBatch(ctx,item,{strict=false,folder=item.name,withHash=false}={}) {
+  if(!validCapture.test(item.name))throw Error('Invalid batch');
+  const dir=locate(ctx,'captures',folder),ds=assertDir(dir);
+  const manifest=path.join(dir,'manifest.json');
+  if(regular(manifest).size>2n*BigInt(MiB))throw Error('Unexpected manifest size');
+  const raw=fs.readFileSync(manifest),m=JSON.parse(raw);
+  if(m.id!==item.name||!m.terminal||!Array.isArray(m.frames)||m.frames.length>120||m.frames.length!==m.savedFrames)
+    throw Error('Unsettled or invalid capture manifest');
+  const valid=m.storageVersion===1&&m.runId===item.run&&(m.retention===item.retention||item.retention==='keep'&&m.retention==='temp')&&['completed','stopped'].includes(m.state)&&
+    m.inFlight===0&&m.writeFailures===0&&!m.error;
+  if(strict&&!valid)throw Error('Capture not eligible');
+  const names=new Set(['manifest.json']);
+  for(const f of m.frames) {
+    if(!/^frame-\d{4}\.png$/.test(f.file)||names.has(f.file))throw Error('Invalid capture file');
+    names.add(f.file);
   }
-  return {account,projects,volumes};
-}
-export function balances(db,root,policy,providerId,usage=usageIndex(db)) {
-  const limits=effective(db,root,policy,providerId);
-  const {account}=usage,project=usage.projects.get(root.project)??0;
-  const {used:volume,held}=usage.volumes.get(root.volume)??{used:0,held:0};
-  const free=freeBytes(root.dir),minimum=Math.ceil(limits.minFreeMiB*MiB);
-  const remaining={disk:free-minimum-held};
-  const warnings=[];
-  if(free<limits.warnFreeMiB*MiB)warnings.push('LOW_DISK_SPACE');
-  for(const [scope,used] of Object.entries({account,volume,project})){
-    const limit=Math.floor(limits[scope+'MiB']*MiB);
-    remaining[scope]=limit-used;
-    if(used>=limit*limits.warnAtPercent/100)warnings.push(scope+'_QUOTA');
+  let bytes=0,sha=null;const stamps=[],byName={},files=fs.readdirSync(dir).sort();
+  if(files.includes('index.html'))names.add('index.html');
+  if(files.length!==names.size||files.some(n=>!names.has(n)))throw Error('Unrecognized file in capture');
+  for(const n of files){
+    const file=path.join(dir,n),s=regular(file);
+    if(s.dev!==ds.dev)throw Error('Volume mismatch');
+    bytes+=Number(s.size);
+    byName[n]=stamp(s);
+    if(n!=='index.html')stamps.push([n,stamp(s)]);
+    if(withHash&&item.kind==='shot'&&n.endsWith('.png')&&s.size<48n*BigInt(MiB))sha=hash(fs.readFileSync(file));
   }
-  return {limits,remaining,warnings,freeBytes:free,minFreeBytes:minimum,
-    availableBytes:Math.max(0,Math.min(...Object.values(remaining)))};
+  const signature=hash(JSON.stringify([identity(ds),hash(raw),stamps]));
+  return {dir,bytes,sha,signature,valid,files,m,stamps:byName,viewer:byName['index.html']??null};
 }
-function finish(db,item,bytes,state,stamp=null){
-  db.prepare('UPDATE items SET state=?,bytes=?,reserved=0,signature=?,finished=? WHERE id=?')
-    .run(state,bytes,stamp,Date.now(),item.id);
+export function settle(ctx,name,{refresh=false}={}) {
+  const row=store(ctx,db=>find(db,ctx,'captures',name));
+  if(!row||row.state==='legacy')return;
+  if(!refresh&&row.state!=='pending')return brief(row,ctx.policy);
+  let snap;
+  try{snap=inspectBatch(ctx,row,{withHash:true});}
+  catch{return brief(row,ctx.policy);}
+  return store(ctx,db=>{
+    const item=find(db,ctx,'captures',name);
+    if(!item||item.id!==row.id)return;
+    if(item.state==='pending'||refresh&&item.signature===snap.signature){
+      const state=snap.valid?'ready':'incomplete';
+      const duplicate=snap.sha?db.prepare("SELECT name FROM objects WHERE service=? AND kind='shot' AND state='ready' AND meta=? AND id!=? LIMIT 1").get(ctx.service,snap.sha,item.id)?.name:null;
+      db.prepare('UPDATE objects SET state=?,bytes=?,reserved=0,finished=coalesce(finished,?),signature=?,meta=? WHERE id=?')
+        .run(state,snap.bytes,Date.now(),snap.signature,snap.sha,item.id);
+      return {...brief(find(db,ctx,'captures',name),ctx.policy),...(duplicate?{duplicateOf:duplicate}:{})};
+    }
+    return brief(item,ctx.policy);
+  });
 }
-function abandon(db,item,root){
-  // Unknown or incomplete results are never cleanup candidates.
+export function abandon(ctx,ticket) {
+  const f=locate(ctx,ticket.area,ticket.name);
   let bytes=0;
-  try {
-    if(item.provider==='capture'){
-      const dir=safePath(root,item.rel);
-      for(const name of fs.readdirSync(dir))bytes+=Number(regular(path.join(dir,name)).size);
-    } else bytes=Number(regular(safePath(root,item.rel,{directory:false})).size);
-  }catch(e){
-    if(e.code!=='ENOENT')return;
+  if(stat(f)){
+    if(ticket.area==='captures'){assertDir(f);for(const n of fs.readdirSync(f))bytes+=Number(regular(path.join(f,n)).size);}
+    else bytes=Number(regular(f).size);
   }
-  if(bytes)finish(db,item,bytes,'incomplete');
-  else db.prepare('DELETE FROM items WHERE id=?').run(item.id);
+  store(ctx,db=>{
+    if(bytes)db.prepare("UPDATE objects SET state='incomplete',reserved=0,bytes=?,finished=? WHERE id=? AND state='pending'").run(bytes,Date.now(),ticket.id);
+    else db.prepare("DELETE FROM objects WHERE id=? AND state='pending'").run(ticket.id);
+  });
 }
-export function settle(db,item,root) {
-  if(!item||item.state!=='pending')return;
+export function reconcile(ctx,{beforeLaunch=false}={}) {
+  const pending=store(ctx,db=>db.prepare("SELECT * FROM objects WHERE service=? AND state='pending'").all(ctx.service));
+  for(const r of pending)try{
+    if(r.area==='captures'&&settle(ctx,r.name)?.state!=='pending')continue;
+    const fresh=Date.now()-r.created<60000;
+    if(r.area==='captures'){
+      const launch=currentRun(ctx);
+      if(!launch||alive(launch.pid))continue;
+      if(fresh&&!(beforeLaunch&&launch.runId===r.run&&launch.gameDir===path.join(ctx.runtime,'client')))continue;
+    }else if(fresh||alive(r.writer))continue;
+    abandon(ctx,r);
+  }catch{/* Keep the reservation if ownership cannot be verified. */}
+}
+export function expiry(row,policy) {
+  if(row.state!=='ready'||row.retention!=='temp'||row.area!=='captures')return null;
+  return row.released!=null?row.released+policy.retention.releaseGraceMinutes*60000:
+    row.finished+(row.kind==='clip'?policy.retention.clipHours:policy.retention.temporaryHours)*3600000;
+}
+export function brief(row,policy) {
+  return {state:row.state,bytes:row.bytes,reserved:row.reserved,retention:row.retention,eligibleAt:expiry(row,policy)};
+}
+export function retain(ctx,{id,action}) {
+  settle(ctx,id);
+  return store(ctx,db=>{
+    const item=find(db,ctx,'captures',id);
+    if(!item||item.state!=='ready'||!['keep','release'].includes(action))throw fault('CAPTURE_PROTECTED','Only settled managed captures can change retention');
+    if(action==='release'&&item.retention!=='temp')throw fault('CAPTURE_PROTECTED','Protected evidence cannot be released');
+    if(action==='keep')db.prepare("UPDATE objects SET retention='keep',released=NULL WHERE id=?").run(item.id);
+    else db.prepare('UPDATE objects SET released=coalesce(released,?) WHERE id=?').run(Date.now(),item.id);
+    return {id,...brief(find(db,ctx,'captures',id),ctx.policy)};
+  });
+}
+export function writeProtected(c,area,file,kind,data,{replace=false}={}) {
+  const ctx=layout(c),name=path.basename(file);
+  if(path.join(ctx.dirs[area],name)!==file)throw Error('Storage path mismatch');
+  const staged=replace?name+'.'+randomUUID()+'.tmp':name;
+  const ticket=reserve(ctx,area,staged,kind,Buffer.byteLength(data)),target=locate(ctx,area,staged);
   try{
-    const dir=safePath(root,item.rel);
-    const m=readJson(path.join(dir,'manifest.json'));
-    if(!m.terminal||m.id!==item.id)return;
-    if(m.state==='failed'||m.state==='interrupted')return abandon(db,item,root);
-    const snap=inspectBatch(root,item);
-    finish(db,item,snap.bytes,'ready',snap.signature);
-  }catch {/* Partial writes stay reserved until the client has stopped. */}
-}
-// Recover CLI-started captures without polling game processes or traversing old frames.
-export function settlePending(db) {
-  for(const item of db.prepare("SELECT * FROM items WHERE state='pending'").all()){
-    const root=rootById(db,item.root);
-    try{
-      assertRoot(root);
-      if(item.provider==='capture') {
-        settle(db,item,root);
-        if(Date.now()-item.created>60000&&live(launchInfo(root,clientOf(item.rel))?.pid)===false&&
-           db.prepare('SELECT state FROM items WHERE id=?').get(item.id)?.state==='pending')abandon(db,item,root);
-      }else if(live(item.owner)===false)abandon(db,item,root);
-    }catch{/* Inaccessible roots keep their reservations. */}
-  }
-}
-
-export function reserve(rootId,{providerId,kind,rel,bytes,retention='keep',id=randomUUID(),runId=randomUUID(),player=null}) {
-  label(providerId);label(kind);
-  if(!uuid.test(id)||!uuid.test(runId)||!Number.isSafeInteger(bytes)||bytes<=0||!['keep','temp'].includes(retention))
-    throw Error('Invalid storage reservation');
-  const parts=rel.split('/');
-  if(!parts.every(v=>/^[a-zA-Z0-9_.-]+$/.test(v)&&!v.endsWith('.')))throw Error('Unsafe storage path');
-  if(providerId==='capture'&&capturePath.exec(rel)?.[1]!==id)throw Error('Invalid capture path');
-  if(providerId!=='capture'&&retention!=='keep')throw Error('Only the capture provider can issue temporary files');
-  return store(db=>{
-    const policy=readPolicy(),root=rootById(db,rootId);
-    assertRoot(root);settlePending(db);
-    if(root.type==='observed')throw Error('Inventory-only directory');
-    const existing=db.prepare('SELECT * FROM items WHERE id=?').get(id);
-    if(existing&&(existing.root!==rootId||existing.rel!==rel||existing.provider!==providerId||existing.kind!==kind||
-        existing.retention!==retention||existing.state!=='pending'||existing.reserved!==bytes))throw Error('Reservation ID already used');
-    const budget=balances(db,root,policy,providerId);
-    if(!existing){
-      if(bytes>budget.availableBytes) {
-        const scopes=Object.keys(budget.remaining).filter(k=>budget.remaining[k]<bytes);
-        const shortfall=bytes-Math.min(...Object.values(budget.remaining));
-        const error=Error('Storage limit ('+scopes.join(', ')+') for project '+root.project+': need '+bytes+' bytes, available '+budget.availableBytes+
-          ', short by '+shortfall+'. Reduce the capture or check mc_storage_status and mc_storage_plan.');
-        error.code='STORAGE_LIMIT';error.projectId=root.project;error.shortfall=shortfall;throw error;
+    fs.writeFileSync(target,data,{flag:'wx'});
+    store(ctx,db=>{
+      if(replace){
+        if(stat(file))regular(file);
+        fs.renameSync(target,file);
+        db.prepare('DELETE FROM objects WHERE service=? AND area=? AND name=?').run(ctx.service,area,name);
       }
-      if(parts.length>1)safePath(root,parts.slice(0,-1).join('/'),{create:true});
-      if(fs.existsSync(path.join(root.dir,rel)))throw Error('Output already exists');
-      db.prepare(`INSERT INTO items(id,root,rel,player,run,provider,kind,retention,state,bytes,reserved,created,owner)
-        VALUES(?,?,?,?,?,?,?,?,'pending',0,?,?,?)`).run(id,rootId,rel,player,runId,providerId,kind,retention,bytes,Date.now(),process.pid);
-    }
-    return {id,rootId,runId:existing?.run??runId,projectId:root.project,serviceId:root.service,bytes,retention,
-      minFreeBytes:budget.minFreeBytes,warnings:budget.warnings};
-  });
-}
-export function abort(id) {
-  store(db=>{
-    const item=db.prepare("SELECT * FROM items WHERE id=? AND state='pending'").get(id);
-    if(item)abandon(db,item,rootById(db,item.root));
-  });
-}
-export function commit(id) {
-  return store(db=>{
-    const item=db.prepare('SELECT * FROM items WHERE id=?').get(id);
-    if(!item)throw Error('Unknown reservation');
-    if(item.state!=='pending')return;
-    const root=rootById(db,item.root);
-    if(item.provider==='capture')return settle(db,item,root);
-    const s=regular(safePath(root,item.rel,{directory:false}));
-    finish(db,item,Number(s.size),'ready',signature(s));
-    return Number(s.size);
-  });
-}
-export function writeProtected(c,rel,kind,data) {
-  const root=register(c);
-  const ticket=reserve(root.id,{providerId:'bridge',kind,rel,bytes:Buffer.byteLength(data)});
-  const file=path.join(root.dir,rel);
-  try {fs.writeFileSync(file,data,{flag:'wx'});commit(ticket.id);return file;}
-  catch(e){abort(ticket.id);throw e;}
-}
-// Track individual external outputs without granting a scanner or a cleaner access
-// to the surrounding server. Account for both files during an atomic replacement.
-export function replaceProtected(c,file,kind,data){
-  const dir=path.dirname(file),name=path.basename(file);
-  if(!/^[a-zA-Z0-9_-][a-zA-Z0-9_.-]*\.jar$/.test(name))throw Error('Invalid JAR filename');
-  fs.mkdirSync(dir,{recursive:true});
-  const root=store(db=>rootRow(db,c,{dir,type:'external'}));
-  const temp=name+'.'+randomUUID()+'.tmp',ticket=reserve(root.id,{
-    providerId:'bridge',kind,rel:temp,bytes:Buffer.byteLength(data)
-  });
-  const target=path.join(root.dir,name),staged=path.join(root.dir,temp);
-  try {
-    fs.writeFileSync(staged,data,{flag:'wx'});
-    store(db=>{
-      assertRoot(root);
-      if(fs.existsSync(target))regular(target);
-      fs.renameSync(staged,target);
-      const s=regular(target);
-      db.prepare('DELETE FROM items WHERE root=? AND rel=?').run(root.id,name);
-      db.prepare('UPDATE items SET rel=? WHERE id=?').run(name,ticket.id);
-      finish(db,ticket,Number(s.size),'ready',signature(s));
+      const s=regular(file);
+      db.prepare("UPDATE objects SET name=?,state='ready',bytes=?,reserved=0,finished=?,signature=? WHERE id=?")
+        .run(name,Number(s.size),Date.now(),stamp(s),ticket.id);
     });
-  }catch(e){abort(ticket.id);throw e;}
+  }catch(e){abandon(ctx,ticket);throw e;}
+  return file;
 }
-export function retain(c,{id,action}) {
-  if(!uuid.test(id)||!['keep','release'].includes(action))throw Error('Invalid capture retention request');
-  return store(db=>{
-    const root=findRoot(db,c);
-    if(!root)throw Error('No registered captures for this runtime');
-    assertRoot(root);
-    const rel=clientRel(c)+'/screenshots/captures/'+id;
-    const row=()=>db.prepare("SELECT * FROM items WHERE root=? AND rel=? AND provider='capture'").get(root.id,rel);
-    settle(db,row(),root);
-    const item=row();
-    if(!item||item.state!=='ready')throw Error('Only successfully settled, managed captures support retention changes');
-    const pinned=db.prepare('SELECT 1 FROM refs WHERE item=?').get(id);
-    if(action==='keep')db.prepare('INSERT OR IGNORE INTO refs VALUES(?,?)').run(id,'user');
-    else {
-      if(item.retention!=='temp'||pinned)throw Error('Protected capture cannot be released');
-      db.prepare('UPDATE items SET released=coalesce(released,?) WHERE id=?').run(Date.now(),id);
-    }
-    return {id,action,retention:action==='keep'?'keep':'temp',eligibleAt:expiry(row(),readPolicy(),action==='keep')};
-  });
-}
-export function expiry(item,policy,pinned=false){
-  if(item.retention!=='temp'||item.state!=='ready'||pinned)return null;
-  return item.released===null?item.finished+policy.retention.temporaryHours*3600000:
-    item.released+policy.retention.releaseGraceMinutes*60000;
+export async function capture(c,options,single,retention='keep',rpc) {
+  const ctx=layout(c);reconcile(ctx);
+  const frames=single?1:Math.ceil(options.durationMs*options.fps/1000);
+  const name=evidenceStamp()+'-'+(single?'shot':'clip')+(options.label?'-'+options.label:'')+'-'+randomUUID().slice(0,8);
+  const ticket=reserve(ctx,'captures',name,single?'shot':'clip',5*options.width*options.height*frames+MiB,{retention});
+  let result;
+  try {
+    result=await rpc(c,single?'screenshot':'capture_start',{...options,storageId:name,runId:ticket.run,retention,
+      minFreeBytes:Math.ceil(ctx.policy.limits.minFreeMiB*MiB)});
+  }catch(e){
+    if(e.bridgeCode==='CLIENT_OFFLINE'||e.cause?.code==='ECONNREFUSED'||e.bridgeCode==='CLIENT_RPC')abandon(ctx,ticket);
+    throw e;
+  }
+  if((single?result.captureId:result.id)!==name){
+    abandon(ctx,ticket);
+    return {...result,storage:{retention:'keep',warning:'OLD_CLIENT_RESTART_REQUIRED'}};
+  }
+  const usage=single?settle(ctx,name):brief(ticket,ctx.policy);
+  return {...result,storage:{...usage,warnings:ticket.warnings,projectId:ctx.project,serviceId:ctx.service,rootId:rootId(ctx),runId:ticket.run}};
 }

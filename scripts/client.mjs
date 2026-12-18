@@ -1,118 +1,121 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import net from 'node:net';
-import { spawn } from 'node:child_process';
-import { libraries, minecraftVersion, bridgeJar } from './paths.mjs';
+import { artifactReady, bridgeArtifact, chooseProfile, checkVersions, migrationTarget, serverHeader } from './versions.mjs';
+import { spawn, spawnSync } from 'node:child_process';
+import { root, libraries } from './paths.mjs';
+import {logTail,fault} from './diagnostics.mjs';
+import {evidenceZone} from './testlab.mjs';
+import {launchState,processState,checkControlPort} from './windows.mjs';
+import {isDownload,restorePacks} from './pack-cache.mjs';
 
 export function properties(file) {
   return Object.fromEntries(fs.readFileSync(file,'utf8').split(/\r?\n/).filter(l=>l.trim()&&!/^\s*[#!]/.test(l)).map(l=>{const i=l.indexOf('=');return [l.slice(0,i).trim(),l.slice(i+1).trim()];}));
 }
-export async function rpc(c,op,args={}) {
-  if(!c.clientPort)throw Error(`Test player ${c.username} has not been launched; call mc_launch with player "${c.username}"`);
-  const token=fs.readFileSync(path.join(c.runtimeDir,'client','bridge-token.txt'),'utf8').trim();
-  const response=await fetch(`http://127.0.0.1:${c.clientPort}/rpc`,{method:'POST',headers:{Authorization:`Bearer ${token}`,'Content-Type':'application/json'},body:JSON.stringify({...args,op}),signal:AbortSignal.timeout(18000)});
+/**
+ * Server resource packs accumulate in <gameDir>/downloads (one copy per rebuilt pack: GTGuns once
+ * reached 10 GB). Before each launch keep only the newest packs within a small budget.
+ */
+export function pruneDownloads(gameDir,{maxFiles=12,maxBytes=512*1024**2}={}) {
+  const dir=path.join(gameDir,'downloads');
+  let stat;try{stat=fs.lstatSync(dir);}catch{return {removed:0,freedBytes:0};}
+  if(!stat.isDirectory()||stat.isSymbolicLink())return {removed:0,freedBytes:0,skipped:'not a plain directory'};
+  const files=[];
+  if(!Number.isSafeInteger(maxFiles)||!Number.isSafeInteger(maxBytes)||maxFiles<1||maxBytes<0)throw Error('Invalid pack cache budget');
+  for(const group of fs.readdirSync(dir,{withFileTypes:true})){
+    if(!group.isDirectory())continue;
+    const folder=path.join(dir,group.name);
+    for(const e of fs.readdirSync(folder,{withFileTypes:true})){
+      if(!e.isFile()||!isDownload(group.name,e.name))continue;
+      const f=path.join(folder,e.name),s=fs.lstatSync(f);
+      if(s.isFile()&&s.nlink===1)files.push({f,size:s.size,mtime:s.mtimeMs});
+    }
+  }
+  files.sort((a,b)=>b.mtime-a.mtime);
+  let kept=0,bytes=0,removed=0,freedBytes=0;
+  for(const x of files){
+    if(kept<maxFiles&&bytes+x.size<=maxBytes){kept++;bytes+=x.size;continue;}
+    try{fs.unlinkSync(x.f);}catch{continue;}removed++;freedBytes+=x.size;
+  }
+  return {removed,freedBytes,kept,keptBytes:bytes};
+}
+export async function rpc(c,op,args={},timeoutMs=18000) {
+  if(c.base&&!c.clientPort)throw fault('CLIENT_OFFLINE','ENOENT: this player has not been launched');
+  const file=path.join(c.runtimeDir,'client','bridge-token.txt');
+  if(!fs.existsSync(file))throw fault('CLIENT_OFFLINE','ENOENT: no active client token','核对 project，使用 mc_launch 启动本项目客户端。');
+  const token=fs.readFileSync(file,'utf8').trim();
+  const response=await fetch(`http://127.0.0.1:${c.clientPort}/rpc`,{method:'POST',headers:{Authorization:`Bearer ${token}`,'Content-Type':'application/json'},body:JSON.stringify({...args,op}),signal:AbortSignal.timeout(Math.max(1,Math.ceil(timeoutMs)))});
   const data=await response.json();
-  if(!response.ok||!data.ok)throw Error(data.error||`Bridge HTTP ${response.status}`);
+  if(!response.ok||!data.ok)throw fault(data.code??(response.status===504?'TIMEOUT':'CLIENT_RPC'),data.error||('Bridge HTTP '+response.status),data.hint);
   return data;
 }
-const PLAYER_NAME=/^[A-Za-z0-9_]{1,16}$/;
-/**
- * Settings for one test player. Without a name (or with the configured username) this is the configured default
- * player, unchanged. Any other name gets its own game directory under runtimeDir/players/<name>; its endpoint port is
- * chosen at launch and kept in that directory's launch state.
- */
-export function playerConfig(c,name) {
-  const base=c.base??c;
-  if(name===undefined||name===null||name===base.username)return base;
-  if(typeof name!=='string'||!PLAYER_NAME.test(name))throw Error('player must be 1-16 letters, digits or underscores');
-  if(name.toLowerCase()===base.username.toLowerCase())throw Error(`player "${name}" differs from the default player "${base.username}" only by case; the server treats them as the same name`);
-  const runtimeDir=path.join(base.runtimeDir,'players',name);
-  let state=null;
-  try {state=JSON.parse(fs.readFileSync(path.join(runtimeDir,'client','launch-state.json'),'utf8'));}catch {}
-  return {...base,base,player:name,username:name,runtimeDir,clientPort:state?.port};
-}
-function processAlive(pid) {
-  if(!Number.isInteger(pid))return false;
-  try {process.kill(pid,0);return true;}catch {return false;}
-}
-/** Every test player that has a game directory: the default one plus those launched by name, with their live state. */
-export async function listPlayers(c) {
-  const base=c.base??c;
-  const names=[base.username];
-  const dir=path.join(base.runtimeDir,'players');
-  if(fs.existsSync(dir))for(const name of fs.readdirSync(dir).sort())
-    if(PLAYER_NAME.test(name)&&name!==base.username&&fs.existsSync(path.join(dir,name,'client','launch-state.json')))names.push(name);
-  const players=[];
-  for(const name of names) {
-    const p=playerConfig(base,name), gameDir=path.join(p.runtimeDir,'client');
-    let state=null;
-    try {state=JSON.parse(fs.readFileSync(path.join(gameDir,'launch-state.json'),'utf8'));}catch {}
-    const entry={player:name,default:name===base.username,running:processAlive(state?.pid),connected:false,port:p.clientPort??null,gameDir};
-    if(entry.running)try {
-      const s=await rpc(p,'status');
-      Object.assign(entry,{connected:s.connected,hidden:s.hidden,focused:s.focused,screen:s.screen});
-    }catch(e) {entry.endpoint=String(e.message).slice(0,200);}
-    players.push(entry);
-  }
-  return players;
-}
-function freePort() {
-  return new Promise((resolve,reject)=>{
-    const server=net.createServer();
-    server.once('error',reject);
-    server.listen(0,'127.0.0.1',()=>{const {port}=server.address();server.close(()=>resolve(port));});
-  });
-}
-/** Values of the mc_options settings in a fresh test client: the launch seed below plus vanilla defaults. */
-export const optionDefaults={language:'zh_cn',viewDistance:6,chatVisibility:'FULL',chatColors:true,mainHand:'RIGHT',skinParts:{cape:true,jacket:true,leftSleeve:true,rightSleeve:true,leftPantsLeg:true,rightPantsLeg:true,hat:true},allowServerListing:true,particles:'ALL',simulationDistance:5,guiScale:2,fov:70,gamma:0.5,autoJump:false,bobView:true,hideGui:false,debugOverlay:false,advancedItemTooltips:false};
-export async function launch(c) {
+export async function launch(c, game,{backend='auto',viewport}={}) {
+  if(!['auto','vulkan','opengl'].includes(backend))throw Error('Invalid graphics backend');
+  const selected=chooseProfile(c,game ?? migrationTarget,!game && c.profilePinned ? c.version : undefined);
+  c={...c,version:selected.name};
+  const versions=await checkVersions(selected.game,c,undefined,c.projectRoot);
+  versions.bridge={...versions.bridge,profile:selected.name,game:selected.game,loader:selected.loader};
   const gameDir=path.join(c.runtimeDir,'client');
-  if(c.clientPort)try {const status=await rpc(c,'status');return {alreadyRunning:true,player:c.username,...status};}catch(e) {
+  try {
+    const status=await rpc(c,'status',{fields:['pid','version','connected','screen','render','graphics']},2200);
+    if(status.version !== selected.game) throw Error('Active client '+status.version+' differs from requested '+selected.game);
+    return {alreadyRunning:true,...status,versions,settingsApplied:false};
+  }catch(e) {
     if(!/ENOENT|fetch failed|ECONNREFUSED/.test(String(e)))throw Error(`Existing endpoint could not be verified: ${e.message}`);
   }
   const statePath=path.join(gameDir,'launch-state.json');
-  if(fs.existsSync(statePath)) {
-    const old=JSON.parse(fs.readFileSync(statePath));let alive=false;
-    try {process.kill(old.pid,0);alive=true;}catch{}
-    if(alive)throw Error('The previous client process is still running or starting. Check its log before launching again.');
-  }
+  const previous=await processState(launchState(c));
+  if(previous==='alive'||previous==='unknown')throw fault('CLIENT_BUSY','Existing client is running or ownership is uncertain','先检查 mc_diagnose，勿重复启动或按旧 PID 结束进程。');
+  await checkControlPort(c.clientPort);
   if(!['127.0.0.1','localhost','::1'].includes(c.serverHost))throw Error('Dedicated offline test client is restricted to your local development server');
   const props=properties(path.join(c.serverDir,'server.properties'));
   if(props['online-mode']!=='false')throw Error('This launcher uses a separate offline test identity and requires an existing local offline-mode test server. It does not change online-mode.');
   if(Number(props['server-port'])!==c.serverPort)throw Error('Configured server port does not match server.properties');
+  const runningGame=/Starting minecraft server version ([\w.-]+)/i.exec(serverHeader(c.serverDir))?.[1];
+  if (runningGame && runningGame !== selected.game) throw Error('Server '+runningGame+' and selected client '+selected.game+' differ; select a matching server or explicitly pin the regression profile.');
   const {jars,profile}=libraries(c);
+  if (!artifactReady(selected.game)) {
+    const build=spawnSync(process.execPath,[path.join(root,'scripts','build.mjs'),'--config-stdin'],{
+      input:JSON.stringify(c),encoding:'utf8',windowsHide:true});
+    if(build.status!==0 || !artifactReady(selected.game)) throw Error('Bridge build failed for '+selected.game+': '+(build.stderr || build.error || 'artifact mismatch'));
+  }
+  versions.bridge.artifactCurrent=true;
   if(!/fabric/.test(profile.mainClass))throw Error('Select a Fabric loader profile');
-  const mc=minecraftVersion(profile,c), modJar=bridgeJar(mc);
-  if(!fs.existsSync(modJar))throw Error(`The bridge mod has not been built for Minecraft ${mc}; run node scripts/build.mjs "${c.version}"`);
   const username=c.username;
-  if(!PLAYER_NAME.test(username))throw Error('Invalid test player name');
-  // Every client costs about 2 GB of memory and its own rendering, so the number running at once is capped.
-  const others=(await listPlayers(c)).filter(p=>p.running&&p.player!==username);
-  const max=c.maxPlayers??4;
-  if(others.length>=max)throw Error(`${others.length} test clients are already running (${others.map(p=>p.player).join(', ')}); the limit is ${max} (maxPlayers in the configuration). Shut one down first.`);
-  // The default player keeps its configured port; any other player gets a free one for this run.
-  if(c.player)c={...c,clientPort:await freePort()};
+  if(!/^[A-Za-z0-9_]{1,16}$/.test(username))throw Error('Invalid test player name');
+  const idleSeconds=c.idleTimeoutSeconds ?? 1800;
+  if(!Number.isInteger(idleSeconds)||idleSeconds<0||idleSeconds>86400)throw Error('idleTimeoutSeconds must be an integer from 0 to 86400');
   fs.mkdirSync(path.join(gameDir,'mods'),{recursive:true});
-  fs.copyFileSync(modJar,path.join(gameDir,'mods','minecraft-dev-bridge.jar'));
+  const reuse=restorePacks(c);
+  const pruned={...pruneDownloads(gameDir,c.packCache),reuse};
+  fs.copyFileSync(bridgeArtifact(selected.game),path.join(gameDir,'mods','minecraft-dev-bridge.jar'));
   fs.writeFileSync(path.join(gameDir,'bridge-token.txt'),crypto.randomBytes(32).toString('hex'),{mode:0o600});
   const options=path.join(gameDir,'options.txt');
   if(!fs.existsSync(options))fs.writeFileSync(options,'fullscreen:false\noverrideWidth:960\noverrideHeight:600\nguiScale:2\nrenderDistance:6\nsimulationDistance:5\nmaxFps:30\nenableVsync:false\npauseOnLostFocus:false\ninactivityFpsLimit:minimized\nonboardAccessibility:false\nskipMultiplayerWarning:true\njoinedFirstServer:true\ntutorialStep:none\nlang:zh_cn\nsoundCategory_master:0.0\n');
   const uuid=crypto.createHash('md5').update('OfflinePlayer:'+username).digest();uuid[6]=(uuid[6]&15)|48;uuid[8]=(uuid[8]&63)|128;
-  const args=['-Xms256M','-Xmx2G','-XX:StackShadowPages=32','--enable-native-access=ALL-UNNAMED','--add-exports','java.base/jdk.internal.misc=ALL-UNNAMED','-Dmcbridge.dedicated=true',`-Dmcbridge.port=${c.clientPort}`,'-cp',jars.join(path.delimiter),profile.mainClass,'--username',username,'--version',mc,'--gameDir',gameDir,'--assetsDir',path.join(c.minecraftRoot,'assets'),'--assetIndex',profile.assetIndex.id,'--uuid',uuid.toString('hex'),'--accessToken','0','--versionType','release','--width','960','--height','600','--quickPlayMultiplayer',`${c.serverHost}:${c.serverPort}`];
+  const args=['-Xms256M','-Xmx2G','-XX:StackShadowPages=32','--enable-native-access=ALL-UNNAMED','--add-exports','java.base/jdk.internal.misc=ALL-UNNAMED','-Dmcbridge.dedicated=true',`-Dmcbridge.port=${c.clientPort}`,'-cp',jars.join(path.delimiter),profile.mainClass,'--username',username,'--version',selected.game,'--gameDir',gameDir,'--assetsDir',path.join(c.minecraftRoot,'assets'),'--assetIndex',profile.assetIndex.id,'--uuid',uuid.toString('hex'),'--accessToken','0','--versionType','release','--width','960','--height','600','--quickPlayMultiplayer',`${c.serverHost}:${c.serverPort}`];
+  args.unshift(`-Dmcbridge.idleSeconds=${idleSeconds}`,`-Dmcbridge.testProject=${c.projectRoot ?? 'legacy'}`);
+  if (c.captureDir) { fs.mkdirSync(c.captureDir,{recursive:true}); args.unshift(`-Dmcbridge.captureDir=${c.captureDir}`); }
+  if(backend!=='auto') {
+    args.push('--graphicsBackend',backend.toUpperCase());
+  }
+  if(viewport){
+    args[args.indexOf('--width')+1]=String(viewport.width);
+    args[args.indexOf('--height')+1]=String(viewport.height);
+    args.unshift('-Dmcbridge.width='+viewport.width,'-Dmcbridge.height='+viewport.height);
+  }
   const log=fs.openSync(path.join(gameDir,'launch.log'),'w');
+  args.unshift('-Dmcbridge.evidenceZone='+evidenceZone);
+  if(process.platform==='win32')args.unshift('-Dstdout.encoding=UTF-8','-Dstderr.encoding=UTF-8');
   const child=spawn(path.join(c.javaHome,'bin','javaw.exe'),args,{cwd:gameDir,detached:true,windowsHide:true,stdio:['ignore',log,log]});
   try {await new Promise((resolve,reject)=>{child.once('spawn',resolve);child.once('error',reject);});}finally{fs.closeSync(log);}
   child.unref();
-  const state={pid:child.pid,runId:crypto.randomUUID(),username,minecraftVersion:mc,port:c.clientPort,startedAt:new Date().toISOString(),gameDir};
-  fs.writeFileSync(statePath,JSON.stringify(state,null,2));
-  return {...state,player:username,message:`Starting hidden client; wait for mc_status${c.player?` with player "${username}"`:''} to report connected=true and inspect mc_logs if it does not.`};
+  const state={pid:child.pid,username,port:c.clientPort,runId:crypto.randomUUID(),startedAt:new Date().toISOString(),gameDir,backend,viewport};
+  const temp=statePath+'.'+crypto.randomUUID()+'.tmp';
+  fs.writeFileSync(temp,JSON.stringify(state,null,2),{flag:'wx'});
+  fs.renameSync(temp,statePath);
+  return {...state,versions,packCache:pruned,previousProcess:previous,settingsApplied:true,message:'Starting hidden client. Use mc_diagnose with waitMs to observe readiness.'};
 }
 export function readLog(file,lines=100) {
-  if(!Number.isInteger(lines)||lines<1||lines>1000)throw Error('lines must be 1..1000');
-  const fd=fs.openSync(file,'r');try {
-    const stat=fs.fstatSync(fd), size=Math.min(stat.size,256*1024), buf=Buffer.alloc(size);
-    fs.readSync(fd,buf,0,size,stat.size-size);
-    return buf.toString('utf8').split(/\r?\n/).slice(-lines).join('\n').replace(/(accessToken[=\s]+)\S+/gi,'$1[REDACTED]');
-  }finally{fs.closeSync(fd);}
+  return logTail(file,{lines}).text;
 }

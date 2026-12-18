@@ -1,0 +1,128 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import {randomUUID} from 'node:crypto';
+import {assertDir,layout,verifyScope,store,stamp,identity,stat,hash,currentRun,MiB} from './db.mjs';
+import {budget,expiry,reconcile,validCapture} from './ledger.mjs';
+
+// Explicit inventory only. Ordinary status, input and capture polling never walk the laboratory.
+export function refresh(ctx) {
+  reconcile(ctx);
+  const start=Date.now();
+  const previous=store(ctx,db=>db.prepare('SELECT area,name,signature,sha FROM physical WHERE service=?').all(ctx.service));
+  const old=new Map(previous.map(f=>[f.area+'/'+f.name,f]));
+  const measured=[],historical=[];
+  let skipped=0,rehashed=0;
+  const roots={...ctx.dirs,clientLogs:path.join(ctx.runtime,'client','logs')};
+  if(ctx.shared&&!ctx.player){
+    roots.bots=path.join(path.dirname(ctx.dirs.captures),'bots');
+    roots.serverLogs=path.join(path.dirname(ctx.runtime),'server','logs');
+  }
+  for(const [area,root] of Object.entries(roots)){
+    if(!stat(root))continue;
+    assertDir(root);
+    const visit=(dir,rel='',depth=0)=>{
+      if(depth>10){skipped++;return 0;}
+      let size=0;
+      for(const e of fs.readdirSync(dir,{withFileTypes:true})){
+        const name=rel?rel+'/'+e.name:e.name,file=path.join(dir,e.name);
+        if(e.isSymbolicLink()||area==='staged'&&!/^[\w.-]+\.jar$/i.test(name)){skipped++;continue;}
+        const info=stat(file);
+        if(!info||info.isSymbolicLink()){skipped++;continue;}
+        let bytes;
+        if(info.isDirectory())bytes=visit(file,name,depth+1);
+        else if(info.isFile()){
+          bytes=Number(info.size);
+          const signature=stamp(info),cached=old.get(area+'/'+name);
+          let sha=cached?.signature===signature?cached.sha:null;
+          if(!sha&&area==='captures'&&/-shot-.*\/frame-0000\.png$/.test(name)&&bytes<=48*MiB){
+            sha=hash(fs.readFileSync(file));rehashed++;
+          }
+          measured.push([ctx.service,area,name,String(info.dev),identity(info),bytes,signature,sha]);
+        }else{skipped++;continue;}
+        size+=bytes;
+        if(depth===0){
+          const kind=area==='captures'?(e.name.includes('-clip-')?'clip':e.name.includes('-shot-')?'shot':'capture'):
+            area==='reports'&&name.includes('-motion-')?'motion':area;
+          historical.push([ctx.service,area,name,kind,String(info.dev),bytes,Number(info.mtimeMs),stamp(info)]);
+        }
+      }
+      return size;
+    };
+    visit(root);
+  }
+  return store(ctx,db=>{
+    const prior=db.prepare('SELECT lastScan FROM services WHERE service=?').get(ctx.service);
+    if(prior.lastScan>start)throw Error('Newer inventory already committed');
+    db.prepare('DELETE FROM physical WHERE service=?').run(ctx.service);
+    const put=db.prepare('INSERT INTO physical VALUES(?,?,?,?,?,?,?,?)');
+    for(const row of measured)put.run(...row);
+    const insert=db.prepare("INSERT INTO objects(id,service,area,name,kind,run,volume,retention,state,bytes,created,finished,signature) VALUES(?,?,?,?,?,'legacy',?,'keep','legacy',?,?,?,?) ON CONFLICT(service,area,name) DO UPDATE SET bytes=excluded.bytes,signature=excluded.signature WHERE objects.state='legacy'");
+    const names=new Set();
+    for(const [service,area,name,kind,volume,bytes,mtime,signature] of historical){
+      names.add(area+'/'+name);
+      insert.run(randomUUID(),service,area,name,kind,volume,bytes,mtime,mtime,signature);
+    }
+    const remove=db.prepare("DELETE FROM objects WHERE id=? AND state!='pending'");
+    for(const r of db.prepare('SELECT id,area,name,state,created FROM objects WHERE service=?').all(ctx.service)){
+      if(r.created>=start||r.state==='pending'||names.has(r.area+'/'+r.name))continue;
+      if(roots[r.area]&&!stat(path.join(roots[r.area],r.name)))remove.run(r.id);
+    }
+    db.prepare('UPDATE services SET lastScan=? WHERE service=?').run(Date.now(),ctx.service);
+    return {files:measured.length,skipped,rehashed};
+  });
+}
+export function storageStatus(c,args={}){
+  const {refresh:scan=false,details=false,limit=10,offset=0}=args;
+  const ctx=layout(c),scope=verifyScope(ctx,c,args);
+  const values=[ctx.service];
+  let filter='service=?';
+  for(const [key,column] of [['volume','volume'],['kind','kind'],['runId','run']]){
+    if(args[key]!==undefined){filter+=' AND '+column+'=?';values.push(args[key]);}
+  }
+  const scanned=scan?refresh(ctx):undefined;
+  if(!scan)reconcile(ctx);
+  return store(ctx,db=>{
+    const b=budget(db,ctx,ctx.runtime);
+    const usage=db.prepare("SELECT count(*) items,coalesce(sum(CASE WHEN state='legacy' THEN bytes ELSE 0 END),0) legacyBytes,coalesce(sum(CASE WHEN state!='legacy' THEN bytes ELSE 0 END),0) managedBytes,coalesce(sum(reserved),0) reservedBytes,coalesce(sum(CASE WHEN retention='keep' OR state NOT IN ('ready','pending') THEN bytes ELSE 0 END),0) protectedBytes,coalesce(sum(CASE WHEN retention='temp' AND state='ready' THEN bytes ELSE 0 END),0) temporaryBytes FROM objects WHERE "+filter).get(...values);
+    const lastScan=db.prepare('SELECT lastScan FROM services WHERE service=?').get(ctx.service).lastScan;
+    const physical=db.prepare('SELECT coalesce(sum(bytes),0) bytes FROM (SELECT max(bytes) bytes FROM physical WHERE service=? GROUP BY physicalId)').get(ctx.service).bytes;
+    const dup=db.prepare('SELECT coalesce(sum(n),0) n FROM (SELECT count(*)-1 n FROM physical WHERE service=? AND sha IS NOT NULL GROUP BY sha)').get(ctx.service).n;
+    const {limits,cleanupMode}=ctx.policy;
+    const categories=Object.fromEntries(db.prepare('SELECT area,sum(bytes) bytes FROM objects WHERE '+filter+' GROUP BY area').all(...values).map(r=>[r.area,r.bytes]));
+    const result={...scope,volume:b.volume,cleanupMode,usage,totals:usage,categories,projectUsedBytes:limits.projectMiB*MiB-b.remaining.project,
+      projectLimitBytes:limits.projectMiB*MiB,remaining:b.remaining,availableBytes:b.available,freeBytes:b.free,warnings:b.warnings,
+      inventory:lastScan?{asOf:lastScan,physicalBytes:physical,duplicateShots:dup,...scanned}:null};
+    if(details){
+      const rows=db.prepare('SELECT name,area,kind,run,volume,state,bytes,reserved,retention,finished,released FROM objects WHERE '+filter+' ORDER BY created DESC,id LIMIT ? OFFSET ?').all(...values,limit+1,offset);
+      result.entries=rows.slice(0,limit).map(r=>({...r,eligibleAt:expiry(r,ctx.policy)}));
+      result.nextOffset=rows.length>limit?offset+limit:null;
+    }
+    return result;
+  });
+}
+export function runSummary(c){
+  const ctx=layout(c),run=currentRun(ctx)?.runId;
+  reconcile(ctx);
+  if(!run)return;
+  return store(ctx,db=>{
+    const rows=db.prepare("SELECT kind,count(*) count,sum(bytes) bytes,sum(reserved) reserved FROM objects WHERE service=? AND run=? GROUP BY kind").all(ctx.service,run);
+    return {runId:run,outputs:rows.reduce((n,r)=>n+r.count,0),bytes:rows.reduce((n,r)=>n+r.bytes,0),
+      reservedBytes:rows.reduce((n,r)=>n+r.reserved,0),byKind:Object.fromEntries(rows.map(r=>[r.kind,r.count]))};
+  });
+}
+export function packBudget(ctx,overrides={}){
+  const cap=Math.floor(ctx.policy.limits.packMiB*MiB);
+  const elsewhere=store(ctx,db=>db.prepare("SELECT coalesce(sum(n),0) n FROM (SELECT max(p.bytes) n FROM physical p JOIN services s ON s.service=p.service WHERE s.project=? AND s.service<>? AND p.area='downloads' GROUP BY p.physicalId)").get(ctx.project,ctx.service).n);
+  return {maxFiles:overrides.maxFiles??12,maxBytes:overrides.maxBytes??Math.max(0,cap-elsewhere),
+    minFreeBytes:Math.ceil(ctx.policy.limits.minFreeMiB*MiB)};
+}
+export function overall(ctx,projectOnly=false){
+  const id=projectOnly?ctx.project:null;
+  return store(ctx,db=>({
+    ...db.prepare("SELECT count(*) services,count(DISTINCT project) projects FROM services WHERE (? IS NULL OR project=?)").get(id,id),
+    ...db.prepare("SELECT count(*) items,coalesce(sum(bytes),0) bytes,coalesce(sum(reserved),0) reservedBytes,coalesce(sum(CASE WHEN state='legacy' THEN 1 ELSE 0 END),0) legacy FROM objects JOIN services USING(service) WHERE (? IS NULL OR project=?)").get(id,id),
+    ...db.prepare('SELECT count(*) files,coalesce(sum(n),0) uniquePhysicalBytes FROM (SELECT physicalId,max(bytes) n FROM physical JOIN services USING(service) WHERE (? IS NULL OR project=?) GROUP BY physicalId)').get(id,id),
+    journal:db.prepare('PRAGMA journal_mode').get().journal_mode,
+    integrity:db.prepare('PRAGMA quick_check').get().quick_check
+  }));
+}

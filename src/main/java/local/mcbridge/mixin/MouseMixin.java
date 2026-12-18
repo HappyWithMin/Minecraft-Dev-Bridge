@@ -1,7 +1,7 @@
 package local.mcbridge.mixin;
 
-import com.mojang.blaze3d.Blaze3D;
 import local.mcbridge.Bridge;
+import com.mojang.blaze3d.Blaze3D;
 import net.minecraft.client.MouseHandler;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
@@ -16,11 +16,6 @@ abstract class MouseMixin {
     @Shadow private double lastHandleMovementTime;
     @Shadow protected abstract void turnPlayer(double mouseDeltaTime);
 
-    @Inject(method = "grabMouse", at = @At("HEAD"), cancellable = true)
-    private void bridgeNoGrab(CallbackInfo ci) {
-        if (Boolean.getBoolean("mcbridge.dedicated")) ci.cancel();
-    }
-
     /** The hidden window never has a grabbed mouse, so vanilla would discard movement; run its turn code directly. */
     @Inject(method = "handleAccumulatedMovement", at = @At("HEAD"))
     private void bridgeTurn(CallbackInfo ci) {
@@ -30,5 +25,18 @@ abstract class MouseMixin {
         accumulatedDY = counts[1];
         turnPlayer(Blaze3D.getTime() - lastHandleMovementTime);
         accumulatedDX = accumulatedDY = 0;
+    }
+
+    @Shadow private boolean ignoreFirstMove;
+
+    @Inject(method = "resyncMousePosition", at = @At("HEAD"), cancellable = true)
+    private void bridgeNoDesktopPosition(CallbackInfo ci) {
+        if (Boolean.getBoolean("mcbridge.dedicated")) ci.cancel();
+    }
+
+    // 没有系统指针回中事件，第一段移动也是有效输入。
+    @Inject(method = "onMove", at = @At("HEAD"))
+    private void bridgeKeepFirstMove(CallbackInfo ci) {
+        if (Boolean.getBoolean("mcbridge.dedicated")) ignoreFirstMove = false;
     }
 }

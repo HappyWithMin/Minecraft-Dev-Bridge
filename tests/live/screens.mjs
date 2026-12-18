@@ -79,7 +79,7 @@ export default async function screens() {
     await cmd('summon pig 2.5 -60 3.5 {NoAI:1b,CustomName:"Probe Pig"}');
     await sleep(500);
     const s2=await t('mc_status',{include:['entities']});
-    check('target reports the block under the crosshair',s2.target.type==='block'&&s2.target.block==='minecraft:gold_block'&&s2.target.z===2&&s2.target.face==='north',JSON.stringify(s2.target));
+    check('target reports the block under the crosshair',s2.target.type.toLowerCase()==='block'&&s2.target.block==='minecraft:gold_block'&&s2.target.z===2&&s2.target.face.toLowerCase()==='north',JSON.stringify(s2.target));
     check('entities lists the nearby pig with its custom name',s2.entities.some(x=>x.entity==='minecraft:pig'&&x.customName==='Probe Pig'),JSON.stringify(s2.entities).slice(0,200));
     for(const c of ['kill @e[type=pig]','bossbar remove probe:bar','scoreboard objectives remove probe','effect clear @a',`title ${NAME} clear`])await cmd(c);
   });

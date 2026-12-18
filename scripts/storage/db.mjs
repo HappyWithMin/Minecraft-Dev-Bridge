@@ -1,105 +1,69 @@
+// Based on HappyWithMin/Minecraft-Dev-Bridge 0.8.0 storage (MIT). This lab uses a separate schema.
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
-import { createHash, randomUUID } from 'node:crypto';
-import { createRequire } from 'node:module';
+import {createHash} from 'node:crypto';
+import {createRequire} from 'node:module';
+import {labHome,projectKey} from '../testlab.mjs';
+import {fault} from '../diagnostics.mjs';
 
-export const MiB=1024*1024;
-export const uuid=/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
-export const hash=value=>createHash('sha256').update(value).digest('hex');
-export const home=()=>path.resolve(process.env.MCBRIDGE_STORAGE_DIR || path.join(os.homedir(),'.minecraft-dev-bridge','storage'));
-export const key=file=>process.platform==='win32'?file.toLowerCase():file;
-export const canonical=file=>fs.realpathSync.native(path.resolve(file));
-export const identity=stat=>String(stat.dev)+':'+stat.ino;
-export const freeBytes=file=>{const s=fs.statfsSync(file);return s.bavail*s.bsize;};
-export function live(pid) {
-  if(!Number.isSafeInteger(pid)||pid<=0)return null;
-  try {process.kill(pid,0);return true;}catch(e){return e.code==='ESRCH'?false:null;}
+export const MiB=1024**2;
+export const hash=b=>createHash('sha256').update(b).digest('hex');
+const key=f=>process.platform==='win32'?f.toLowerCase():f;
+export const stat=f=>fs.lstatSync(f,{bigint:true,throwIfNoEntry:false});
+export const identity=s=>String(s.dev)+':'+s.ino;
+export const stamp=s=>[identity(s),s.size,s.mtimeNs,s.ctimeNs].join('/');
+export function assertDir(dir,create=false) {
+  if(!path.isAbsolute(dir)||dir===path.parse(dir).root)throw Error('Expected an absolute private directory');
+  if(!stat(dir)&&create){
+    const parent=path.dirname(dir);
+    if(parent!==path.parse(parent).root)assertDir(parent,true);
+    try{fs.mkdirSync(dir);}catch(e){if(e.code!=='EEXIST')throw e;}
+  }
+  const s=stat(dir);
+  if(!s?.isDirectory()||s.isSymbolicLink()||key(fs.realpathSync.native(dir))!==key(path.resolve(dir)))
+    throw fault('STORAGE_PATH','Unsafe or missing directory: '+dir);
+  return s;
 }
+export function regular(file){
+  const s=stat(file);
+  if(!s?.isFile()||s.isSymbolicLink()||s.nlink!==1n)throw fault('STORAGE_PATH','Not a private regular file: '+path.basename(file));
+  return s;
+}
+export const physicalFree=dir=>{const s=fs.statfsSync(dir);return s.bavail*s.bsize;};
 export function label(value) {
   if(typeof value!=='string'||!/^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,95}$/.test(value))throw Error('Invalid project, service, provider or environment identifier');
   return value;
 }
 
-const defaults={
-  version:1, cleanupMode:'preview',
-  limits:{accountMiB:102400,volumeMiB:81920,projectMiB:30720,minFreeMiB:1024,warnFreeMiB:5120,warnAtPercent:80},
-  projectRoots:{},
-  retention:{default:'keep',temporaryHours:24,releaseGraceMinutes:15,planMinutes:10},
-  automaticCleanup:{scope:'sameService',allowedClasses:['temporary'],trustedProviders:[]},rules:[]
+
+export const defaults={
+ version:1,cleanupMode:'preview',
+ limits:{accountMiB:8192,volumeMiB:8192,projectMiB:2048,packMiB:512,minFreeMiB:5120,warnFreeMiB:10240,warnAtPercent:80},
+ retention:{default:'keep',temporaryHours:24,clipHours:12,releaseGraceMinutes:15,planMinutes:10},
+ projects:{}
 };
-function fields(obj,keys) {
-  if(!obj||Array.isArray(obj)||typeof obj!=='object'||Object.keys(obj).some(k=>!keys.includes(k)))throw Error('Unknown policy field or invalid object');
+function validateLimits(values){
+  if(!values||typeof values!=='object'||Array.isArray(values))throw Error('Invalid storage limits');
+  for(const [k,v] of Object.entries(values))if(!Object.hasOwn(defaults.limits,k)||!Number.isFinite(v)||v<0||v>(k==='warnAtPercent'?100:2**30))throw Error('Invalid storage limit '+k);
 }
-function limits(obj) {
-  // Old installations may still have the v1 spelling. Never enforce two caps.
-  if(obj&&Object.hasOwn(obj,'serviceMiB')){
-    if(!Object.hasOwn(obj,'projectMiB'))obj.projectMiB=obj.serviceMiB;
-    delete obj.serviceMiB;
+export function policy(dir,project){
+  const f=path.join(dir,'policy.json');
+  const supplied=stat(f)?JSON.parse(fs.readFileSync(f,'utf8').replace(/^\uFEFF/,'')):{};
+  if(!supplied||typeof supplied!=='object'||Array.isArray(supplied)||Object.keys(supplied).some(k=>!Object.hasOwn(defaults,k)))throw Error('Unknown storage policy');
+  const p={...defaults,...supplied};
+  if(p.version!==1||!['preview','auto'].includes(p.cleanupMode))throw Error('Unknown policy version/mode');
+  validateLimits(p.limits);
+  if(!p.projects||typeof p.projects!=='object'||Array.isArray(p.projects))throw Error('Invalid project overrides');
+  for(const [id,override] of Object.entries(p.projects)){label(id);validateLimits(override);if(Object.keys(override).some(k=>!['projectMiB','packMiB'].includes(k)))throw Error('Expected per-project quota or pack limit');}
+  p.limits={...defaults.limits,...p.limits,...p.projects[project]};
+  if(!p.retention||typeof p.retention!=='object'||Array.isArray(p.retention))throw Error('Invalid retention');
+  p.retention={...defaults.retention,...p.retention};
+  for(const [k,v] of Object.entries(p.retention)){
+    if(!Object.hasOwn(defaults.retention,k)||(k==='default'?v!=='keep':(!Number.isFinite(v)||v<0||v>1000000)))throw Error('Invalid retention '+k);
   }
-  fields(obj,Object.keys(defaults.limits));
-  for(const [k,v] of Object.entries(obj))if(!Number.isFinite(v)||v<0||v>(k==='warnAtPercent'?100:2**32))throw Error('Invalid storage limit '+k);
-}
-export function readPolicy() {
-  const file=path.join(home(),'policy.json');
-  let overrides={};
-  try {overrides=JSON.parse(fs.readFileSync(file,'utf8').replace(/^\uFEFF/,''));}
-  catch(e){if(e.code!=='ENOENT')throw Error('Cannot read storage policy: '+e.message);}
-  fields(overrides,Object.keys(defaults));
-  if(Object.hasOwn(overrides,'limits'))limits(overrides.limits);
-  const p={...defaults,...overrides};
-  for(const k of ['limits','retention','automaticCleanup']){
-    fields(p[k],Object.keys(defaults[k]));p[k]={...defaults[k],...p[k]};
-  }
-  if(p.version!==1||!['auto','preview'].includes(p.cleanupMode)||!Array.isArray(p.rules))throw Error('Unsupported storage policy');
-  if(!p.projectRoots||typeof p.projectRoots!=='object'||Array.isArray(p.projectRoots))throw Error('Invalid project roots');
-  const paths=new Set();
-  for(const [id,dirs] of Object.entries(p.projectRoots)){
-    label(id);
-    if(!Array.isArray(dirs))throw Error('Expected project directories');
-    for(const dir of dirs){
-      if(typeof dir!=='string'||!path.isAbsolute(dir)||path.resolve(dir)===path.parse(dir).root||paths.has(key(path.resolve(dir))))
-        throw Error('Invalid or duplicate project directory');
-      paths.add(key(path.resolve(dir)));
-    }
-  }
-  for(const rule of p.rules) {
-    fields(rule,['match','limits']);fields(rule.match,['environment','projectId','serviceId','providerId']);
-    if(!Object.keys(rule.match).length)throw Error('Missing policy selector');
-    Object.values(rule.match).forEach(label);limits(rule.limits);
-  }
-  const a=p.automaticCleanup,r=p.retention;
-  if(a.scope!=='sameService'||JSON.stringify(a.allowedClasses)!=='["temporary"]'||!Array.isArray(a.trustedProviders))throw Error('Unsafe automatic cleanup policy');
-  a.trustedProviders.forEach(label);
-  if(r.default!=='keep'||![r.temporaryHours,r.releaseGraceMinutes,r.planMinutes].every(v=>Number.isFinite(v)&&v>=0&&v<=1e6)||r.planMinutes===0)throw Error('Invalid storage retention policy');
+  if(!p.retention.planMinutes||!p.limits.packMiB||p.limits.warnFreeMiB<p.limits.minFreeMiB)throw Error('Inconsistent storage policy');
   return p;
 }
-
-const schema=`
-CREATE TABLE meta(node TEXT NOT NULL);
-CREATE TABLE roots(
- id TEXT PRIMARY KEY, dir TEXT UNIQUE NOT NULL, rootKey TEXT UNIQUE NOT NULL,
- identity TEXT NOT NULL, volume TEXT NOT NULL, service TEXT NOT NULL,
- server TEXT, environment TEXT NOT NULL, type TEXT NOT NULL, username TEXT,
- seen INTEGER NOT NULL, scan TEXT, project TEXT NOT NULL DEFAULT 'unassigned'
-);
-CREATE INDEX roots_service ON roots(service);
-CREATE INDEX roots_project ON roots(project);
-CREATE TABLE items(
- id TEXT PRIMARY KEY, root TEXT NOT NULL REFERENCES roots(id), rel TEXT NOT NULL,
- player TEXT, run TEXT NOT NULL, provider TEXT NOT NULL, kind TEXT NOT NULL,
- retention TEXT NOT NULL, state TEXT NOT NULL, bytes INTEGER NOT NULL, reserved INTEGER NOT NULL,
- created INTEGER NOT NULL, finished INTEGER, released INTEGER, owner INTEGER, signature TEXT,
- UNIQUE(root,rel)
-);
-CREATE INDEX pending ON items(state,root);
-CREATE INDEX items_root ON items(root,created);
-CREATE TABLE refs(item TEXT REFERENCES items(id) ON DELETE CASCADE, holder TEXT, PRIMARY KEY(item,holder));
-CREATE TABLE plans(id TEXT PRIMARY KEY, expires INTEGER, body TEXT);
-CREATE TABLE launching(root TEXT PRIMARY KEY, pid INTEGER);
-CREATE TABLE audit(at INTEGER, entry TEXT);
-PRAGMA user_version=2;
-`;
 
 function gitDirectory(start){
   for(let dir=start;dir!==path.dirname(dir);dir=path.dirname(dir)){
@@ -121,126 +85,97 @@ function gitDirectory(start){
   }
 }
 
-function mappedProject(paths,policy){
-  let matched,depth=0;
-  for(const [id,parents] of Object.entries(policy.projectRoots))for(const parent of parents){
-    const prefix=key(path.resolve(parent));
-    if(prefix.length>depth&&paths.some(p=>p===prefix||p.startsWith(prefix+path.sep))){
-      matched=id;depth=prefix.length;
-    }
-  }
-  return matched;
-}
 
-// Resolve only when registering a directory. Git worktrees share their common Git directory.
-function detectProject(dirs,policy){
-  const paths=dirs.filter(Boolean).map(dir=>key(path.resolve(dir)));
-  const matched=mappedProject(paths,policy);
-  if(matched)return matched;
-  for(const start of paths){
-    try{
-      const git=gitDirectory(start);
-      if(git)return mappedProject([git],policy)??'git-'+hash(git).slice(0,24);
-    }catch(e){
-      // An inaccessible historical checkout must not block all other projects.
-      if(!['ENOENT','ENOTDIR','EACCES','EPERM'].includes(e.code))throw e;
-    }
+function canonical(dir){return fs.realpathSync.native(dir);}
+export function layout(c) {
+  if(c.base){
+    const parent=layout(c.base),runtime=path.resolve(c.runtimeDir);
+    if(!/^[A-Za-z0-9_]{1,16}$/.test(c.player)||runtime!==path.join(parent.runtime,'players',c.player))
+      throw fault('STORAGE_OWNER','Player runtime mismatch');
+    const evidence=c.base.captureDir?path.join(c.base.captureDir,'players',c.player):null;
+    const dirs={captures:path.join(evidence??path.join(runtime,'client','screenshots'),'captures'),
+      reports:path.join(evidence??runtime,'reports'),backups:path.join(runtime,'backups'),downloads:path.join(runtime,'client','downloads')};
+    if(c.reportDir!==dirs.reports||path.join(c.captureDir,'captures')!==dirs.captures)
+      throw fault('STORAGE_OWNER','Player evidence mismatch');
+    return {...parent,runtime,dirs,player:c.player,service:'s-'+hash(parent.service+'\0'+c.player).slice(0,24)};
   }
-  return null;
+  const runtime=path.resolve(c.runtimeDir);
+  const lab=labHome(),shared=lab&&key(path.dirname(path.dirname(runtime)))===key(path.join(lab,'instances'))&&path.basename(runtime)==='bridge';
+  const captures=path.join(c.captureDir??path.join(runtime,'client','screenshots'),'captures');
+  const reports=c.reportDir??path.join(runtime,'reports');
+  if(shared){
+    const base=path.join(lab,'evidence',path.basename(path.dirname(runtime)));
+    if(key(captures)!==key(path.join(base,'captures'))||key(reports)!==key(path.join(base,'reports')))throw Error('Storage evidence path mismatch');
+  }
+  const home=shared?path.join(lab,'storage'):path.join(runtime,'storage');
+  const owner=c.projectRoot?projectKey(c.projectRoot):projectKey(runtime);
+  let git;
+  if(c.projectRoot&&fs.existsSync(path.join(c.projectRoot,'.git')))try{git=gitDirectory(owner);}catch{}
+  const project=label(c.projectId??(git?'git-':'p-')+hash(git??owner).slice(0,24));
+  const service=label(c.serviceId??'s-'+hash(key(runtime)+'\0'+owner).slice(0,24));
+  const dirs={captures,reports,backups:path.join(runtime,'backups'),downloads:path.join(runtime,'client','downloads')};
+  if(c.serverDir)dirs.staged=path.join(c.serverDir,'plugins','update');
+  return {runtime,dirs,home,project,service,owner,shared:Boolean(shared),policy:policy(home,project)};
 }
-
-function upgradeProjects(db){
-  db.exec("ALTER TABLE roots ADD COLUMN project TEXT NOT NULL DEFAULT 'unassigned'; CREATE INDEX roots_project ON roots(project)");
-  const policy=readPolicy(),groups=new Map();
-  for(const row of db.prepare('SELECT service,dir FROM roots').iterate()){
-    if(!groups.has(row.service))groups.set(row.service,[]);
-    groups.get(row.service).push(row.dir);
-  }
-  const assign=db.prepare('UPDATE roots SET project=? WHERE service=?');
-  for(const [service,dirs] of groups){
-    const project=detectProject(dirs,policy);
-    if(project)assign.run(project,service);
-  }
-  db.exec('PRAGMA user_version=2');
+export const rootId=ctx=>'r-'+hash(key(ctx.runtime)).slice(0,24);
+export function verifyScope(ctx,c,args){
+  const scope={projectId:ctx.project,serviceId:ctx.service,rootId:rootId(ctx),environment:c.environment??(ctx.shared?'shared':'local')};
+  for(const [key,value] of Object.entries(scope))if(args[key]!==undefined&&args[key]!==value)
+    throw fault('STORAGE_OWNER','Storage '+key+' does not match this client','先通过 project 和 player 选择实例，再使用该实例返回的标识。');
+  return scope;
 }
-
-// Never keep a database or a transaction open across an await, a game RPC or a transfer.
-const require=createRequire(import.meta.url);
-export function store(fn) {
-  const dir=home();
-  fs.mkdirSync(dir,{recursive:true,mode:0o700});
-  const {DatabaseSync}=require('node:sqlite');
-  const db=new DatabaseSync(path.join(dir,'index.sqlite'));
+export function currentRun(ctx){
   try{
-    db.exec('PRAGMA busy_timeout=5000; PRAGMA foreign_keys=ON; BEGIN IMMEDIATE');
-    const version=db.prepare('PRAGMA user_version').get().user_version;
-    if(version===0){db.exec(schema);db.prepare('INSERT INTO meta VALUES(?)').run(randomUUID());}
-    else if(version===1)upgradeProjects(db);
-    else if(version!==2)throw Error('Unsupported storage index version');
+    const f=path.join(ctx.runtime,'client','launch-state.json');
+    if(regular(f).size>65536n)return null;
+    const v=JSON.parse(fs.readFileSync(f,'utf8'));
+    return Number.isInteger(v.pid)&&v.pid>0?v:null;
+  }catch{return null;}
+}
+
+const schema=`
+CREATE TABLE IF NOT EXISTS lab_meta(version INTEGER PRIMARY KEY, created INTEGER NOT NULL);
+INSERT OR IGNORE INTO lab_meta VALUES(1,unixepoch()*1000);
+CREATE TABLE IF NOT EXISTS services(service TEXT PRIMARY KEY,project TEXT NOT NULL,owner TEXT NOT NULL,runtime TEXT UNIQUE NOT NULL,dirs TEXT NOT NULL,lastScan INTEGER);
+CREATE INDEX IF NOT EXISTS idx_scope ON services(project);
+CREATE TABLE IF NOT EXISTS objects(id TEXT PRIMARY KEY, service TEXT NOT NULL REFERENCES services(service),area TEXT NOT NULL,name TEXT NOT NULL,kind TEXT NOT NULL,
+ run TEXT NOT NULL,volume TEXT NOT NULL,retention TEXT NOT NULL,state TEXT NOT NULL,bytes INTEGER NOT NULL DEFAULT 0,reserved INTEGER NOT NULL DEFAULT 0,
+ created INTEGER NOT NULL,finished INTEGER,released INTEGER,writer INTEGER,signature TEXT,meta TEXT,UNIQUE(service,area,name));
+CREATE INDEX IF NOT EXISTS idx_objects ON objects(service,area,state,finished);
+CREATE INDEX IF NOT EXISTS idx_pending ON objects(state) WHERE state='pending';
+CREATE TABLE IF NOT EXISTS plans(id TEXT PRIMARY KEY,service TEXT NOT NULL,expires INTEGER NOT NULL,body TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS launching(service TEXT PRIMARY KEY,pid INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS audit(at INTEGER NOT NULL,service TEXT NOT NULL,operation TEXT NOT NULL,bytes INTEGER NOT NULL,count INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS physical(service TEXT NOT NULL,area TEXT NOT NULL,name TEXT NOT NULL,volume TEXT NOT NULL,physicalId TEXT NOT NULL,bytes INTEGER NOT NULL,
+ signature TEXT NOT NULL,sha TEXT,PRIMARY KEY(service,area,name));
+CREATE INDEX IF NOT EXISTS idx_content ON physical(service,sha);
+CREATE INDEX IF NOT EXISTS idx_inode ON physical(physicalId);
+`;
+const require=createRequire(import.meta.url);
+export function store(ctx,fn) {
+  assertDir(ctx.home,true);
+  const file=path.join(ctx.home,'index.sqlite');
+  for(const suffix of ['','-wal','-shm','-journal'])if(stat(file+suffix))regular(file+suffix);
+  const {DatabaseSync}=require('node:sqlite');
+  const db=new DatabaseSync(file);
+  try {
+    db.exec('PRAGMA busy_timeout=5000;PRAGMA foreign_keys=ON;');
+    if(db.prepare('PRAGMA journal_mode').get().journal_mode!=='wal'&&db.prepare('PRAGMA journal_mode=WAL').get().journal_mode!=='wal')
+      throw Error('WAL unavailable on this volume');
+    db.exec('PRAGMA synchronous=NORMAL;PRAGMA wal_autocheckpoint=256;BEGIN IMMEDIATE');
+    if(!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='lab_meta'").get()){
+      if(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table'").get())throw Error('Unexpected database schema');
+      db.exec(schema);
+    }
+    if(db.prepare('SELECT version FROM lab_meta').get()?.version!==1)throw Error('Unsupported lab storage schema');
+    const old=db.prepare('SELECT * FROM services WHERE service=?').get(ctx.service);
+    if(!old)db.prepare('INSERT INTO services(service,project,owner,runtime,dirs) VALUES(?,?,?,?,?)').run(ctx.service,ctx.project,ctx.owner,ctx.runtime,JSON.stringify(ctx.dirs));
+    else if(old.owner!==ctx.owner||old.project!==ctx.project||old.runtime!==ctx.runtime||old.dirs!==JSON.stringify(ctx.dirs))
+      throw fault('STORAGE_OWNER','Conflicting project or service registration');
     const result=fn(db);
-    if(result?.then)throw Error('Async storage transaction');
+    if(result?.then)throw Error('No asynchronous work inside a storage transaction');
     db.exec('COMMIT');
     return result;
-  }finally{db.close();}
-}
-
-export function assertRoot(root) {
-  const stat=fs.lstatSync(root.dir,{bigint:true});
-  if(!stat.isDirectory()||stat.isSymbolicLink()||identity(stat)!==root.identity||key(canonical(root.dir))!==root.rootKey)
-    throw Error('Storage directory changed: '+root.dir);
-}
-export function rootRow(db,c,{type='runtime',dir=c.runtimeDir}={}) {
-  const base=c.base??c;
-  if(!dir||!base.runtimeDir)throw Error('Missing runtimeDir');
-  const resolved=canonical(dir),rootKey=key(resolved),s=fs.statSync(resolved,{bigint:true});
-  if(!s.isDirectory()||resolved===path.parse(resolved).root)throw Error('Use a dedicated directory');
-  const server=base.serverDir?hash(key(fs.existsSync(base.serverDir)?canonical(base.serverDir):path.resolve(base.serverDir))):null;
-  const old=db.prepare('SELECT * FROM roots WHERE rootKey=?').get(rootKey);
-  const promoting=old?.type==='observed'&&type==='runtime';
-  const known=promoting?null:old;
-  const requested=base.serviceId??known?.service;
-  const member=known&&known.project!=='unassigned'?known:requested&&
-    db.prepare("SELECT project FROM roots WHERE service=? AND type!='observed' AND project!='unassigned' LIMIT 1").get(label(requested));
-  const identified=base.projectId??member?.project??
-    detectProject([base.runtimeDir,base.serverDir,base.configDir],readPolicy());
-  // Different projects may use the same test server with independent runtimes.
-  const bound=server&&!member&&db.prepare(`SELECT service,project FROM roots
-    WHERE server=? AND (? IS NULL OR project=? OR project='unassigned')
-    ORDER BY project='unassigned' LIMIT 1`).get(server,identified,identified);
-  const service=label(requested??bound?.service??old?.service??randomUUID());
-  const project=label(identified??bound?.project??'unassigned');
-  const environment=label(base.environment??old?.environment??'local');
-  if(member&&member.project!==project)throw Error('Project ownership conflict. Use storage-cli.mjs assign-project to reassign an existing service.');
-  if(!member&&project!=='unassigned')db.prepare("UPDATE roots SET project=? WHERE service=? AND project='unassigned'").run(project,service);
-  if(old) {
-    assertRoot(old);
-    if(!promoting&&(old.type!==type||old.service!==service||(old.server&&server&&server!==old.server)))
-      throw Error('Storage ownership conflict at '+resolved);
-    db.prepare('UPDATE roots SET seen=?,server=coalesce(server,?),environment=?,username=coalesce(?,username),service=?,type=?,project=? WHERE id=?')
-      .run(Date.now(),server,environment,base.username??null,service,type,project,old.id);
-    return {...old,environment,type,service,project};
-  }
-  if(type!=='external') {
-    for(const other of db.prepare("SELECT rootKey FROM roots WHERE type!='external'").all()){
-      if(rootKey.startsWith(other.rootKey+path.sep)||other.rootKey.startsWith(rootKey+path.sep))
-        throw Error('Nested runtime directories would overlap: '+resolved);
-    }
-  }
-  const id=randomUUID();
-  db.prepare('INSERT INTO roots VALUES(?,?,?,?,?,?,?,?,?,?,?,NULL,?)').run(id,resolved,rootKey,identity(s),String(s.dev),service,
-    server,environment,type,base.username??null,Date.now(),project);
-  return db.prepare('SELECT * FROM roots WHERE id=?').get(id);
-}
-export function effective(db,root,policy,providerId='capture') {
-  const result={...policy.limits},matched=[];
-  const members=policy.rules.length?db.prepare('SELECT DISTINCT service,environment FROM roots WHERE project=?').all(root.project):[];
-  for(const [i,{match,limits}] of policy.rules.entries()) {
-    if(match.projectId&&match.projectId!==root.project||
-      !members.some(m=>(!match.serviceId||m.service===match.serviceId)&&(!match.environment||m.environment===match.environment))||
-      match.providerId&&match.providerId!==providerId&&!db.prepare('SELECT 1 FROM items i JOIN roots r ON r.id=i.root WHERE r.project=? AND i.provider=?').get(root.project,match.providerId))continue;
-    matched.push(i);
-    for(const [name,value] of Object.entries(limits))
-      result[name]=(name==='minFreeMiB'||name==='warnFreeMiB'?Math.max:Math.min)(result[name],value);
-  }
-  return {...result,matchedRules:matched};
+  }catch(e){try{db.exec('ROLLBACK');}catch{}throw e;}
+  finally {db.close();}
 }

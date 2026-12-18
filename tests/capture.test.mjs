@@ -7,6 +7,7 @@ import { spawnSync } from 'node:child_process';
 import { captureOptions, captureDirectory, gallery, imageBlock } from '../scripts/capture.mjs';
 import { config, root } from '../scripts/paths.mjs';
 import { execute } from '../scripts/tools.mjs';
+import {removeTree} from '../scripts/copy-tree.mjs';
 
 test('resolution, duration and total-pixel limits are validated before actions',async()=>{
   assert.deepEqual(captureOptions({},true),{width:1920,height:1080});
@@ -16,6 +17,10 @@ test('resolution, duration and total-pixel limits are validated before actions',
 });
 test('capture ids and viewer filenames cannot escape the capture directory',()=>{
   assert.throws(()=>captureDirectory({runtimeDir:'x'},'../outside'),/id/);
+  assert.match(captureDirectory({captureDir:'x'},'20261108-153012-shot-xm157-lens-3fdd95df'),/captures[\\/]20261108-153012-shot-xm157-lens-3fdd95df$/);
+  assert.throws(()=>captureDirectory({captureDir:'x'},'20261108-153012-shot-../-3fdd95df'),/id/);
+  assert.deepEqual(captureOptions({label:'xm157-lens'},true),{width:1920,height:1080,label:'xm157-lens'});
+  assert.throws(()=>captureOptions({label:'bad/label'},true),/label/);
   assert.throws(()=>gallery({frames:[{file:'../secret.png'}]}),/filename/);
   const html=gallery({id:'test',frames:[{file:'frame-0000.png',capturedAt:'</script><script>bad()</script>',elapsedMs:0}]});
   assert.ok(html.includes('\\u003c/script>'));assert.ok(!html.includes('</script><script>bad()'));
@@ -29,6 +34,6 @@ test('Java schedule and fast PNG encoder preserve exact pixels',()=>{
     fs.mkdirSync(path.join(temp,'client','screenshots'),{recursive:true});
     assert.throws(()=>imageBlock({runtimeDir:temp},path.join(temp,'test.png')),/outside/);
   } finally {
-    assert.equal(path.dirname(temp),os.tmpdir());assert.ok(path.basename(temp).startsWith('mcbridge-png-test-'));fs.rmSync(temp,{recursive:true,force:true});
+    assert.equal(path.dirname(temp),os.tmpdir());assert.ok(path.basename(temp).startsWith('mcbridge-png-test-'));removeTree(temp);
   }
 });

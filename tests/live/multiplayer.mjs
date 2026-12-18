@@ -30,7 +30,7 @@ export default async function multiplayer() {
     await t('mc_look',{player:B,yaw:180,pitch:15});
     await sleep(300);
     const seen=await st(undefined,{include:['tablist','entities']});
-    check('the default player has the second in its tab list and in sight',seen.tabList.players.some(p=>p.name===B)&&seen.entities.some(e=>e.entity==='minecraft:player'&&e.name===B)&&seen.target.type==='entity'&&seen.target.name===B,JSON.stringify({tab:seen.tabList.players.map(p=>p.name),target:seen.target}));
+    check('the default player has the second in its tab list and in sight',seen.tabList.players.some(p=>p.name===B)&&seen.entities.some(e=>e.entity==='minecraft:player'&&e.name===B)&&seen.target.type.toLowerCase()==='entity'&&seen.target.name===B,JSON.stringify({tab:seen.tabList.players.map(p=>p.name),target:seen.target}));
     const since=(await st(B)).latestEvent;
     await t('mc_chat',{message:'hello from the default player'});
     const heard=await t('mc_wait',{player:B,event:{types:['chat'],contains:'hello from the default player',since},timeoutMs:4000});
@@ -76,7 +76,7 @@ export default async function multiplayer() {
     const list=(await t('mc_players')).players;
     check('mc_shutdown all closes both clients',r.shutdown.length===2&&list.every(p=>!p.running),JSON.stringify(list.map(p=>[p.player,p.running])));
     let threw='';
-    try {await st(B);}catch(x) {threw=x.message;}
+    try {await st(B,{strict:true});}catch(x) {threw=x.message;}
     check('a stopped player reports a connection error, not stale state',/fetch failed|ECONNREFUSED/.test(threw),threw);
   });
 }

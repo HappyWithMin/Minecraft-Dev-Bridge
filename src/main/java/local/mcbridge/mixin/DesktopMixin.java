@@ -13,10 +13,14 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 abstract class DesktopMixin {
     @Inject(method = "openUri", at = @At("HEAD"), cancellable = true)
     private static void bridgeNoBrowser(URI uri, CallbackInfo ci) {
-        if (Boolean.getBoolean("mcbridge.dedicated")) { System.out.println("[Minecraft Dev Bridge] blocked opening " + uri); ci.cancel(); }
+        if (Boolean.getBoolean("mcbridge.dedicated")) { ci.cancel(); }
     }
     @Inject(method = "openPath", at = @At("HEAD"), cancellable = true)
     private static void bridgeNoFileManager(Path path, CallbackInfo ci) {
-        if (Boolean.getBoolean("mcbridge.dedicated")) { System.out.println("[Minecraft Dev Bridge] blocked opening " + path); ci.cancel(); }
+        if (Boolean.getBoolean("mcbridge.dedicated")) {
+            System.out.println("[Minecraft Dev Bridge] blocked opening " +
+                ("resourcepacks".equals(String.valueOf(path.getFileName())) ? "resourcepacks" : "local folder"));
+            ci.cancel();
+        }
     }
 }

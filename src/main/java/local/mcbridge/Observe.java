@@ -4,123 +4,33 @@ import com.google.gson.*;
 import com.mojang.brigadier.suggestion.Suggestion;
 import local.mcbridge.mixin.BossAccess;
 import local.mcbridge.mixin.HudAccess;
-import local.mcbridge.mixin.ScreenAccess;
 import local.mcbridge.mixin.TabAccess;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.client.multiplayer.PlayerInfo;
 import net.minecraft.core.registries.BuiltInRegistries;
-import net.minecraft.network.chat.ClickEvent;
 import net.minecraft.network.chat.Component;
-import net.minecraft.network.chat.HoverEvent;
-import net.minecraft.network.chat.Style;
 import net.minecraft.network.chat.numbers.StyledFormat;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.item.ItemStack;
-import net.minecraft.world.phys.BlockHitResult;
-import net.minecraft.world.phys.EntityHitResult;
-import net.minecraft.world.phys.HitResult;
 import net.minecraft.world.scores.DisplaySlot;
 import net.minecraft.world.scores.Objective;
 import net.minecraft.world.scores.PlayerScoreEntry;
 import net.minecraft.world.scores.PlayerTeam;
 import net.minecraft.world.scores.Scoreboard;
-import java.time.Instant;
 import java.util.*;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 
-/** What the server shows the player, as data: received text with its click actions, HUD state and what the crosshair is on. */
+
+/** Read-only observations adapted from HappyWithMin/Minecraft-Dev-Bridge (MIT). */
 public final class Observe {
-    private static final int CAPACITY=500;
-    private record Click(String text,ClickEvent event,String hover) {}
-    private record Event(long seq,long tick,String time,String type,String text,List<Click> clicks) {}
-    private static final ArrayDeque<Event> EVENTS=new ArrayDeque<>();
-    private static long sequence;
-
     private Observe() {}
-
-    /** Called from the game's own chat and HUD setters, so it records exactly what the player was shown. */
     public static void record(String type,Component component) {
-        if(!Bridge.enabled()||component==null)return;
-        List<Click> clicks=new ArrayList<>();
-        Compat.forEachStyled(component,(style,text)->{
-            ClickEvent click=style.getClickEvent();
-            if(click!=null&&clicks.size()<16) {
-                HoverEvent hover=style.getHoverEvent();
-                clicks.add(new Click(text,click,hover instanceof HoverEvent.ShowText show?show.value().getString():null));
-            }
-        });
-        if(EVENTS.size()>=CAPACITY)EVENTS.removeFirst();
-        EVENTS.addLast(new Event(++sequence,Bridge.currentTick(),Instant.now().toString(),type,component.getString(),clicks));
+        if (Bridge.enabled()&&component!=null) Bridge.recordEvent(type,component);
     }
 
-    static long latest() {return sequence;}
-
-    static JsonObject events(JsonObject r) {
-        long since=r.has("since")?(long)Bridge.number(r,"since",0,Long.MAX_VALUE):0;
-        int limit=r.has("limit")?Bridge.integer(r,"limit",1,200):50;
-        Set<String> types=new HashSet<>();
-        if(r.has("types"))for(JsonElement e:r.getAsJsonArray("types"))types.add(e.getAsString());
-        String contains=r.has("contains")?r.get("contains").getAsString():null;
-        JsonArray out=new JsonArray();
-        List<Event> matched=new ArrayList<>();
-        for(Event e:EVENTS)if(e.seq>since&&(types.isEmpty()||types.contains(e.type))&&(contains==null||e.text.contains(contains)))matched.add(e);
-        // The newest entries win when there are more than the limit; the caller pages forward with since.
-        boolean truncated=matched.size()>limit;
-        for(Event e:truncated&&since==0?matched.subList(matched.size()-limit,matched.size()):matched.subList(0,Math.min(limit,matched.size()))) {
-            JsonObject o=Bridge.obj("seq",e.seq,"tick",e.tick,"time",e.time,"type",e.type,"text",e.text);
-            if(!e.clicks.isEmpty()) {
-                JsonArray clicks=new JsonArray();
-                for(int i=0;i<e.clicks.size();i++) {
-                    Click c=e.clicks.get(i);
-                    JsonObject click=Bridge.obj("index",i,"text",c.text,"action",c.event.action().getSerializedName(),"value",value(c.event));
-                    if(c.hover!=null)click.addProperty("hover",c.hover);
-                    clicks.add(click);
-                }
-                o.add("clicks",clicks);
-            }
-            out.add(o);
-        }
-        JsonObject result=Bridge.obj("ok",true,"latest",sequence,"oldest",EVENTS.isEmpty()?0:EVENTS.peekFirst().seq,"truncated",truncated);
-        result.add("events",out);
-        return result;
-    }
-
-    private static String value(ClickEvent event) {
-        return switch(event) {
-            case ClickEvent.RunCommand c -> c.command();
-            case ClickEvent.SuggestCommand c -> c.command();
-            case ClickEvent.OpenUrl c -> c.uri().toString();
-            case ClickEvent.CopyToClipboard c -> c.value();
-            case ClickEvent.ChangePage c -> String.valueOf(c.page());
-            case ClickEvent.Custom c -> c.id()+c.payload().map(tag->" "+tag).orElse("");
-            default -> event.toString();
-        };
-    }
-
-    /** Performs the click a player makes on a piece of chat text, through the handler the chat screen itself uses. */
-    static JsonObject clickText(Minecraft mc,JsonObject r,long tick) {
-        long seq=(long)Bridge.number(r,"seq",1,Long.MAX_VALUE);
-        int index=r.has("index")?Bridge.integer(r,"index",0,15):0;
-        Event event=null;
-        for(Event e:EVENTS)if(e.seq==seq)event=e;
-        if(event==null)throw new IllegalArgumentException("No such event (it may have left the 500-entry buffer); read mc_events again");
-        if(index>=event.clicks.size())throw new IllegalArgumentException("That event has "+event.clicks.size()+" clickable part(s)");
-        ClickEvent click=event.clicks.get(index).event;
-        String action=click.action().getSerializedName();
-        // Opening links and files or touching the clipboard would act on the real desktop; report them instead.
-        if(click instanceof ClickEvent.OpenUrl||click instanceof ClickEvent.OpenFile||click instanceof ClickEvent.CopyToClipboard)
-            return Bridge.obj("ok",true,"tick",tick,"action",action,"value",value(click),"performed",false,"reason","Not performed outside the game; the value is returned instead");
-        if(click instanceof ClickEvent.SuggestCommand)
-            return Bridge.obj("ok",true,"tick",tick,"action",action,"value",value(click),"performed",false,"reason","A suggestion only fills the chat box; send it with mc_chat or mc_client_command if the player would");
-        ScreenAccess.bridgeHandleGameClickEvent(click,mc,mc.gui.screen());
-        Screen now=mc.gui.screen();
-        return Bridge.obj("ok",true,"tick",tick,"action",action,"value",value(click),"performed",true,"screen",now==null?null:now.getClass().getName());
-    }
-
-    /** Asks for completions the way the chat box does: local command tree first, the server for plugin-provided ones. */
     static void complete(Minecraft mc,JsonObject r,CompletableFuture<JsonObject> result,long tick) {
         if(mc.player==null)throw new IllegalStateException("Client is not in a world");
         String text=r.get("text").getAsString();
@@ -130,16 +40,20 @@ public final class Observe {
         if(!command)throw new IllegalArgumentException("Completions are requested for commands; start the text with /");
         var connection=mc.player.connection;
         // Plugin completions are answered by the server; do not wait for a reply that never comes.
-        Compat.completions(connection,input).orTimeout(5,TimeUnit.SECONDS).whenComplete((suggestions,error)->mc.execute(()->{
+        InputCompat.completions(connection,input).orTimeout(5,TimeUnit.SECONDS).whenComplete((suggestions,error)->mc.execute(()->{
             if(error!=null) {result.completeExceptionally(new IllegalStateException(error instanceof TimeoutException?"The server did not answer the completion request within 5 seconds":"Completion failed: "+error.getMessage()));return;}
+            if(result.isDone())return;
+            if(mc.player==null||mc.player.connection!=connection){result.completeExceptionally(new IllegalStateException("Connection changed"));return;}
             JsonArray list=new JsonArray();
+            int limit=r.has("limit")?Bridge.integer(r,"limit",1,80):16;
             for(Suggestion s:suggestions.getList()) {
+                if(list.size()>=limit)break;
                 JsonObject o=Bridge.obj("text",s.getText(),"applied","/"+s.apply(input));
                 if(s.getTooltip()!=null)o.addProperty("tooltip",s.getTooltip().getString());
                 list.add(o);
             }
             JsonObject o=Bridge.obj("ok",true,"tick",tick,"text",text,"start",suggestions.getRange().getStart()+1,"end",suggestions.getRange().getEnd()+1);
-            o.add("suggestions",list);
+            o.addProperty("total",suggestions.getList().size());o.addProperty("truncated",list.size()<suggestions.getList().size());o.add("suggestions",list);
             result.complete(o);
         }));
     }
@@ -152,7 +66,7 @@ public final class Observe {
         player.addProperty("armor",p.getArmorValue());
         player.addProperty("xpLevel",p.experienceLevel);
         player.addProperty("xpProgress",p.experienceProgress);
-        player.addProperty("gameMode",mc.gameMode.getPlayerMode().getName());
+        if(mc.gameMode!=null)player.addProperty("gameMode",mc.gameMode.getPlayerMode().getName());
         player.addProperty("dimension",p.level().dimension().identifier().toString());
         player.addProperty("flying",p.getAbilities().flying);
         player.addProperty("gliding",p.isFallFlying());
@@ -165,16 +79,6 @@ public final class Observe {
         JsonArray effects=new JsonArray();
         for(var e:p.getActiveEffects())effects.add(Bridge.obj("effect",BuiltInRegistries.MOB_EFFECT.getKey(e.getEffect().value()).toString(),"amplifier",e.getAmplifier(),"durationTicks",e.isInfiniteDuration()?-1:e.getDuration()));
         player.add("effects",effects);
-    }
-
-    static JsonObject target(Minecraft mc) {
-        HitResult hit=mc.hitResult;
-        if(hit instanceof BlockHitResult block&&hit.getType()==HitResult.Type.BLOCK) {
-            var pos=block.getBlockPos();
-            return Bridge.obj("type","block","block",BuiltInRegistries.BLOCK.getKey(mc.level.getBlockState(pos).getBlock()).toString(),"x",pos.getX(),"y",pos.getY(),"z",pos.getZ(),"face",block.getDirection().getName());
-        }
-        if(hit instanceof EntityHitResult entity)return entity(mc,entity.getEntity());
-        return Bridge.obj("type","miss");
     }
 
     private static JsonObject entity(Minecraft mc,Entity e) {

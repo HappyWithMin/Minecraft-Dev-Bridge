@@ -1,7 +1,8 @@
 import readline from 'node:readline';
-import { readFileSync } from 'node:fs';
+import {readFileSync} from 'node:fs';
 const {version}=JSON.parse(readFileSync(new URL('../package.json',import.meta.url),'utf8'));
-import { definitions, content, cancelScenarios } from './tools.mjs';
+import { definitions, content } from './tools.mjs';
+import {diagnostic} from './diagnostics.mjs';
 const input=readline.createInterface({input:process.stdin,crlfDelay:Infinity});
 const send=obj=>process.stdout.write(JSON.stringify({jsonrpc:'2.0',...obj})+'\n');
 // MCP stdio uses one JSON-RPC message per line, not HTTP Content-Length framing.
@@ -22,9 +23,11 @@ input.on('line',line=>{
   if(req.method!=='tools/call'){send({id:req.id,error:{code:-32601,message:'Method not found'}});return;}
   const run=async()=>{
     try{send({id:req.id,result:await content(req.params?.name,req.params?.arguments??{})});}
-    catch(e){send({id:req.id,result:{isError:true,content:[{type:'text',text:e.message}]}});}
+    catch(e){
+      const payload={ok:false,error:diagnostic(e)};
+      send({id:req.id,result:{isError:true,structuredContent:payload,content:[{type:'text',text:JSON.stringify(payload)}]}});
+    }
   };
-  if(['mc_stop','mc_shutdown'].includes(req.params?.name)) {cancelScenarios();void run();}
-  else if(req.params?.name==='mc_capture_stop')void run();
+  if(['mc_stop','mc_shutdown','mc_capture_stop','mc_status','mc_events','mc_logs','mc_history','mc_diagnose'].includes(req.params?.name))void run();
   else chain=chain.then(run);
 });

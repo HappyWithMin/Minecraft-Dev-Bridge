@@ -1,3 +1,6 @@
 * text=auto eol=lf
 *.png binary
 *.jar binary
+
+*.jar.json text eol=lf
+*.cmd text eol=crlf

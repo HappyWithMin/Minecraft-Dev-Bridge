@@ -92,7 +92,7 @@ export default async function actions() {
     await t('mc_interact',{action:'attack'});
     await sleep(400);
     const hit=await cmd('data get entity @e[type=pig,limit=1,sort=nearest] Health');
-    check('attack hits the entity under the crosshair',s.target.type==='entity'&&s.target.entity==='minecraft:pig'&&!/10\.0f/.test(hit),s.target.type+' '+hit);
+    check('attack hits the entity under the crosshair',s.target.type.toLowerCase()==='entity'&&s.target.entity==='minecraft:pig'&&!/10\.0f/.test(hit),s.target.type+' '+hit);
     const m=mark();
     await t('mc_input',{keys:['sneak','use'],durationMs:200});
     await sleep(500);

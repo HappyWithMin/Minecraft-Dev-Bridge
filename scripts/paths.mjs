@@ -2,24 +2,20 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { fileURLToPath } from 'node:url';
+import {checkPath,readJson} from './local-path.mjs';
 
 export const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-export const configPath = process.env.MCBRIDGE_CONFIG || path.join(os.homedir(), '.minecraft-dev-bridge', 'config.json');
+const unifiedConfig = path.join(root, '..', '运行数据', 'minecraft-dev-bridge', 'config.json');
+export const configPath = process.env.MCBRIDGE_CONFIG || (fs.existsSync(unifiedConfig) ? unifiedConfig : path.join(os.homedir(), '.minecraft-dev-bridge', 'config.json'));
 export function config() {
-  if (!fs.existsSync(configPath)) throw Error(`Run setup first; missing ${configPath}. Setup: node "${path.join(root, 'scripts', 'setup.mjs')}" <minecraftRoot> <resolved Fabric 26.3 or 26.4 profile> <serverDir> <javaHome>`);
-  return {...JSON.parse(fs.readFileSync(configPath, 'utf8')),configDir:path.dirname(path.resolve(configPath))};
-}
-/** Minecraft versions the bridge mod is built for, with the source directory of each version's compatibility layer. */
-export const supportedVersions = {'26.3':'v26_3','26.4':'v26_4'};
-export const bridgeJar = mc => path.join(root, 'dist', `minecraft-dev-bridge-${mc}.jar`);
-/** The Minecraft version of a resolved launcher profile: PCL records it as clientVersion; minecraftVersion in the configuration overrides. */
-export function minecraftVersion(profile, c = {}) {
-  const mc = c.minecraftVersion ?? profile.clientVersion;
-  if (!mc) throw Error(`Cannot tell which Minecraft version the profile "${profile.id}" is; add "minecraftVersion" (for example "26.4") to the configuration`);
-  if (!supportedVersions[mc]) throw Error(`Minecraft ${mc} is not supported; supported versions: ${Object.keys(supportedVersions).join(', ')}`);
-  return mc;
+  const file = process.env.MCBRIDGE_CONFIG || configPath;
+  if (!fs.existsSync(file)) throw Error(`Run setup first; missing ${file}`);
+  const c=readJson(checkPath(file,'configuration'));
+  for(const k of ['minecraftRoot','runtimeDir','serverDir','javaHome','captureDir','reportDir','tempDir'])if(c[k])checkPath(c[k],k);
+  return c;
 }
 export function libraries(c) {
+  if(!c.version||path.basename(c.version)!==c.version||['.','..'].includes(c.version))throw Error('Invalid Fabric profile');
   const dir = path.join(c.minecraftRoot, 'versions', c.version);
   const profile = JSON.parse(fs.readFileSync(path.join(dir, c.version + '.json'), 'utf8'));
   if (profile.inheritsFrom) throw Error('Use a resolved launcher profile (inheritsFrom is not supported).');

@@ -1,16 +1,25 @@
 package local.mcbridge;
 
 import com.google.gson.*;
+import local.mcbridge.mixin.ActionAccess;
 import com.sun.net.httpserver.HttpServer;
 import net.fabricmc.api.ClientModInitializer;
 import net.fabricmc.loader.api.FabricLoader;
 import net.minecraft.client.*;
 import net.minecraft.client.gui.components.AbstractWidget;
-import net.minecraft.client.gui.components.EditBox;
 import net.minecraft.client.gui.components.events.ContainerEventHandler;
 import net.minecraft.client.gui.components.events.GuiEventListener;
-import net.minecraft.client.gui.screens.ConnectScreen;
 import net.minecraft.client.gui.screens.Screen;
+import net.minecraft.client.gui.components.EditBox;
+import net.minecraft.client.gui.screens.inventory.AbstractContainerScreen;
+import org.lwjgl.sdl.SDLMouse;
+import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.world.inventory.ContainerInput;
+import net.minecraft.world.phys.BlockHitResult;
+import net.minecraft.world.phys.EntityHitResult;
+import net.minecraft.world.phys.HitResult;
+import org.lwjgl.sdl.SDLVideo;
+import net.minecraft.client.gui.screens.ConnectScreen;
 import net.minecraft.client.gui.screens.TitleScreen;
 import net.minecraft.client.gui.screens.multiplayer.JoinMultiplayerScreen;
 import net.minecraft.client.multiplayer.ServerData;
@@ -18,20 +27,10 @@ import net.minecraft.client.multiplayer.ServerList;
 import net.minecraft.client.multiplayer.resolver.ServerAddress;
 import net.minecraft.client.resources.language.I18n;
 import net.minecraft.network.chat.Component;
-import net.minecraft.client.gui.screens.inventory.AbstractContainerScreen;
 import net.minecraft.client.gui.screens.inventory.CreativeModeInventoryScreen;
-import net.minecraft.client.input.MouseButtonEvent;
-import net.minecraft.client.input.MouseButtonInfo;
-import net.minecraft.client.player.ClientInput;
-import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.util.Mth;
-import net.minecraft.util.StringUtil;
-import net.minecraft.world.entity.player.Input;
 import net.minecraft.world.inventory.AbstractContainerMenu;
-import net.minecraft.world.inventory.ContainerInput;
 import net.minecraft.world.item.ItemStack;
-import net.minecraft.world.phys.Vec2;
-import org.lwjgl.sdl.SDLVideo;
 import java.net.*;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
@@ -39,39 +38,74 @@ import java.security.MessageDigest;
 import java.time.Instant;
 import java.util.*;
 import java.util.concurrent.*;
-import java.util.function.Supplier;
 
 /** All game state is accessed on the game thread; the HTTP worker only queues jobs. */
 public class Bridge implements ClientModInitializer {
     private static final Gson JSON = new GsonBuilder().serializeNulls().create();
     private static final Queue<Job> JOBS = new ConcurrentLinkedQueue<>();
+    private static final Queue<CompletableFuture<JsonObject>> INVENTORY_RESULTS=new ArrayDeque<>();
     private static final int MAX_PENDING = 64;
     private static boolean enabled;
     private static HttpServer server;
     private static ExecutorService workers;
     private static Path gameDir;
-    private static long tick, frame, inputUntil;
-    private static boolean forward, back, left, right, jump, sneak, sprint, use, attack;
+    private static IdleDeadline idle;
+    private static long tick, frame;
+    private static volatile long lastTickNs, lastFrameNs;
+    private static volatile JsonObject graphics;
+    private static final long START=System.nanoTime();
+
+    // No Minecraft or SDL calls here. The HTTP worker can diagnose a blocked render thread.
+    private static JsonObject pulse() {
+        long now=System.nanoTime(), t=lastTickNs, f=lastFrameNs;
+        long tickAge=(now-(t==0?START:t))/1_000_000,frameAge=(now-(f==0?START:f))/1_000_000;
+        return obj("ok",true,"pid",ProcessHandle.current().pid(),"tickAgeMs",Math.max(0,tickAge),
+            "frameAgeMs",Math.max(0,frameAge),"firstTick",t!=0,"firstFrame",f!=0,
+            "stalled",t!=0&&f!=0&&(tickAge>=2000||frameAge>=2000),"graphics",graphics);
+    }
+
+    private static void identifyDevice() {
+        if(graphics!=null)return;
+        var device=com.mojang.blaze3d.systems.RenderSystem.tryGetDevice();
+        if(device==null)return;
+        var info=device.getDeviceInfo();
+        String name=info.name(), vendor=info.vendorName();
+        boolean rtx=vendor.toUpperCase(Locale.ROOT).contains("NVIDIA")&&name.toUpperCase(Locale.ROOT).contains("RTX");
+        boolean windows=System.getProperty("os.name","").startsWith("Windows");
+        graphics=obj("name",name,"vendor",vendor,"type",info.type().name(),"driver",info.driverInfo(),
+            "backend",info.backendName(),"rtx",rtx,"windows",windows,
+            "captureProfile",rtx&&windows?"windows-rtx":"standard");
+    }
+    static boolean windowsRtx() {
+        var info=graphics;
+        return info!=null&&info.get("rtx").getAsBoolean()&&info.get("windows").getAsBoolean();
+    }
+    private static final Deque<String> feedback = new ArrayDeque<>();
+    private static final Events events=new Events();
+    static boolean enabled(){return enabled;}
+    static void recordEvent(String type,Component value){events.add(tick,type,value);}
+    private static final String session = UUID.randomUUID().toString();
     private static boolean turning, turnLinear;
     private static long turnStart, turnNanos;
     private static double turnYaw, turnPitch, turnedYaw, turnedPitch;
-    /** Tick at which a held use/attack starts; one tick late when sneak changes so the server learns the sneak state first. */
-    private static long startTick;
-    private static boolean startUse, startAttack;
-    private static Screen lastScreen;
-    private static boolean inWorld;
-    private static Job current;
-    private static final RemoteInput INPUT = new RemoteInput();
+    private static long cursor;
+    private static Object connection;
+
+    public static void systemMessage(net.minecraft.network.chat.Component text) {
+        if (!enabled) return;
+        String value = text.getString();
+        if (feedback.size() >= 32) feedback.removeFirst();
+        feedback.addLast(value.substring(0,Math.min(1024,value.length())));
+        cursor++;
+    }
     private record Job(JsonObject request, CompletableFuture<JsonObject> result, long deadline) {}
-    /** Reply for an action that vanilla's own key handling performs later in the tick it was requested in. */
-    private record Deferred(CompletableFuture<JsonObject> result, Supplier<JsonObject> value) {}
-    private static final List<Deferred> DEFERRED = new ArrayList<>();
 
     @Override public void onInitializeClient() {
         // Installing this jar in a normal profile never enables automation implicitly.
         if (!Boolean.getBoolean("mcbridge.dedicated")) return;
         try {
             gameDir = FabricLoader.getInstance().getGameDir().toAbsolutePath();
+            idle = new IdleDeadline(Integer.getInteger("mcbridge.idleSeconds", 1800), System.nanoTime());
             FrameCapture.init(gameDir);
             String token = Files.readString(gameDir.resolve("bridge-token.txt")).trim();
             if (token.length() < 32) throw new IllegalArgumentException("Bridge token must have at least 32 characters");
@@ -92,13 +126,23 @@ public class Bridge implements ClientModInitializer {
                     if (!ex.getRequestMethod().equals("POST") || !ex.getRequestURI().getPath().equals("/rpc")) {code=405; throw new IllegalArgumentException("POST /rpc required");}
                     byte[] body = ex.getRequestBody().readNBytes(65537);
                     if (body.length > 65536) {code=413; throw new IllegalArgumentException("Request too large");}
-                    if (JOBS.size() >= MAX_PENDING) {code=429; throw new IllegalStateException("Queue full");}
                     JsonObject request = JsonParser.parseString(new String(body, StandardCharsets.UTF_8)).getAsJsonObject();
-                    CompletableFuture<JsonObject> future = new CompletableFuture<>();
-                    Job job = new Job(request, future, System.nanoTime()+TimeUnit.SECONDS.toNanos(15));
-                    JOBS.add(job);
-                    try { result = future.get(16, TimeUnit.SECONDS); }
-                    catch (TimeoutException e) {future.cancel(false); code=504; throw new IllegalStateException("Game thread/capture timeout; query status before retrying a mutation");}
+                    idle.touch(System.nanoTime());
+                    String operation=string(request,"op");
+                    if(operation.equals("pulse"))result=pulse();
+                    else {
+                        if (JOBS.size() >= MAX_PENDING) {code=429; throw new IllegalStateException("Queue full");}
+                        CompletableFuture<JsonObject> future = new CompletableFuture<>();
+                        boolean read=operation.equals("status");
+                        long timeout=read&&request.has("budgetMs")?integer(request,"budgetMs",1,15000):15000;
+                        Job job = new Job(request, future, System.nanoTime()+TimeUnit.MILLISECONDS.toNanos(timeout));
+                        JOBS.add(job);
+                        try { result = future.get(timeout+(read?30:1000), TimeUnit.MILLISECONDS); }
+                        catch (TimeoutException e) {
+                            future.cancel(false);JOBS.remove(job);code=504;
+                            throw new IllegalStateException(read?"Status timeout":"Game thread/capture timeout; query status before retrying a mutation");
+                        }
+                    }
                 } catch (Exception e) {
                     if(code==200) code=400;
                     Throwable cause = e instanceof ExecutionException ? e.getCause() : e;
@@ -128,61 +172,58 @@ public class Bridge implements ClientModInitializer {
     public static void tick() {
         if (!enabled) return;
         tick++;
+        lastTickNs=System.nanoTime();
+        identifyDevice();
         Minecraft mc = Minecraft.getInstance();
+        if (connection != mc.getConnection()) {
+            connection = mc.getConnection();
+            turning=false;
+            feedback.clear();
+            events.reset();
+            cursor++;
+        }
+        if (idle.expired(System.nanoTime(), !FrameCapture.activeStatus().isJsonNull())) {
+            System.out.println("[Minecraft Dev Bridge] Idle timeout; stopping the dedicated test client");
+            release(mc); enabled = false; mc.stop(); return;
+        }
         mc.options.pauseOnLostFocus = false;
-        // Clicking through the video settings must not leave a fullscreen request behind for the next launch.
         if(mc.options.fullscreen().get())mc.options.fullscreen().set(false);
-        for(Deferred d:DEFERRED)try {d.result.complete(d.value.get());}catch(Throwable e) {d.result.completeExceptionally(e);}
-        DEFERRED.clear();
-        Screen screen=mc.gui.screen();
-        if(screen!=lastScreen) {lastScreen=screen;Keys.screenChanged(mc);}
-        // Keys held for the world must not leak into the menus shown after a disconnect.
-        if(inWorld&&mc.player==null)Keys.releaseAll(mc);
-        inWorld=mc.player!=null;
-        Keys.tick(mc,tick);
-        if (System.nanoTime() >= inputUntil || mc.player == null || screen!=null) release(mc);
+        while(!INVENTORY_RESULTS.isEmpty()){
+            Screen shown=mc.gui.screen();
+            INVENTORY_RESULTS.remove().complete(obj("ok",true,"tick",tick,"screen",shown==null?null:shown.getClass().getName()));
+        }
+        try {
+            VirtualInput.tick(mc);
+            Movement.tick(mc,tick);
+        }
+        catch (RuntimeException e) {
+            // 模组抛出的重复键或松开回调异常不应让后续输入一直卡住。
+            System.err.println("[Minecraft Dev Bridge] Input timer failed: " + e);
+            release(mc);
+        }
         for (int i=0; i<16; i++) {
             Job job=JOBS.poll(); if(job==null)break;
             if(expired(job))continue;
             try {
                 String op = string(job.request, "op");
-                current=job;
                 if(op.equals("screenshot")) FrameCapture.start(job.request,job.result);
-                else {JsonObject result=execute(mc, op, job.request);if(result!=null)job.result.complete(result);}
+                else if(op.equals("tab_complete")) Observe.complete(mc,job.request,job.result,tick);
+                else if(op.equals("motion") || op.equals("parkour"))
+                    { if(turning)throw new IllegalStateException("Wait for the current turn to finish");
+                      Movement.start(mc,tick,op,job.request,job.result,job.deadline); }
+                else {
+                    JsonObject result=execute(mc,op,job.request);
+                    if(op.equals("inventory"))INVENTORY_RESULTS.add(job.result);
+                    else job.result.complete(result);
+                }
             } catch (Throwable e) {job.result.completeExceptionally(e);}
         }
-        current=null;
-        if(mc.player!=null) {
-            mc.player.input=INPUT;
-            // Held use and attack are real key states: vanilla's key handling repeats use and keeps mining from them.
-            // A key that is down acts in the same tick, so a delayed start keeps it up until then.
-            mc.options.keyUse.setDown(use&&tick>=startTick);
-            mc.options.keyAttack.setDown(attack&&tick>=startTick);
-            if((startUse||startAttack)&&tick>=startTick) {
-                if(startUse)Keys.click(mc.options.keyUse);
-                if(startAttack)Keys.click(mc.options.keyAttack);
-                startUse=startAttack=false;
-            }
-        }
-    }
-
-    public static boolean enabled() {return enabled;}
-    public static long currentTick() {return tick;}
-    public static boolean attackHeld() {return enabled&&attack;}
-    public static boolean keyDown(int scancode) {return enabled&&Keys.isDown(scancode);}
-
-    /** Answers after the current tick has run, so the caller never observes the state from before its own action. */
-    private static JsonObject defer(Supplier<JsonObject> value) {DEFERRED.add(new Deferred(current.result,value));return null;}
-    private static JsonObject deferred(Minecraft mc) {
-        return defer(()->{Screen s=mc.gui.screen();return obj("ok",true,"tick",tick,"screen",s==null?null:s.getClass().getName());});
-    }
-    private static void requireWorld(Minecraft mc) {
-        if(mc.gui.screen()!=null||mc.gui.overlay()!=null)throw new IllegalStateException("Close the current screen first; a player cannot do this while a screen is open");
     }
 
     public static void frame() {
         if(!enabled) return;
         frame++;
+        lastFrameNs=System.nanoTime();
         FrameCapture.frame(frame,tick);
     }
 
@@ -201,6 +242,9 @@ public class Bridge implements ClientModInitializer {
         return new double[]{yaw/degreesPerCount*(mc.options.invertMouseX().get()?-1:1),pitch/degreesPerCount*(mc.options.invertMouseY().get()?-1:1)};
     }
 
+    static String json(Object value) {return JSON.toJson(value);}
+    static JsonElement tree(Object value) {return JSON.toJsonTree(value);}
+
     private static boolean expired(Job job) {
         if(job.result.isDone()) return true;
         if(System.nanoTime()>job.deadline) {job.result.completeExceptionally(new TimeoutException("Queued action expired without execution")); return true;}
@@ -208,14 +252,27 @@ public class Bridge implements ClientModInitializer {
     }
 
     private static JsonObject execute(Minecraft mc, String op, JsonObject r) throws Exception {
+        if (r.has("expectedPid") && r.get("expectedPid").getAsLong() != ProcessHandle.current().pid())
+            throw new IllegalStateException("Test client process changed; inspect status again");
         if(op.equals("status")) return status(mc,r);
-        if(op.equals("events"))return Observe.events(r);
-        if(op.equals("chat_click"))return Observe.clickText(mc,r,tick);
-        if(op.equals("tab_complete")) {Observe.complete(mc,r,current.result,tick);return null;}
+        if(op.equals("events"))return events.read(r);
+        if(op.equals("terrain")) return Terrain.scan(mc,r);
+        if(op.equals("feedback")) {
+            if (!session.equals(string(r,"session"))) throw new IllegalStateException("Client restarted during feedback");
+            long from=r.get("cursor").getAsLong(), first=cursor-feedback.size();
+            return obj("ok",true,"cursor",cursor,"lost",from<first||from>cursor,
+                "messages",feedback.stream().skip(Math.max(0,from-first)).toList());
+        }
+        if(Movement.active() && !Set.of("capture_status","capture_stop","stop","quit").contains(op))
+            throw new IllegalStateException("Movement active; stop before changing input");
+        if(r.has("screen")&&!(mc.gui.screen()==null?"":mc.gui.screen().getClass().getName()).equals(string(r,"screen")))
+            throw new IllegalStateException("Screen changed; inspect status first");
+        if(op.equals("chat_click"))return events.clickText(mc,r,tick);
+        if(op.equals("type"))return VirtualInput.type(mc,r,tick);
         if(op.equals("options"))return ClientOptions.apply(mc,r,tick);
         if(op.equals("disconnect")) {
             if(mc.level==null)return obj("ok",true,"tick",tick,"connected",false,"wasConnected",false);
-            turning=false;release(mc);Keys.releaseAll(mc);
+            release(mc);
             // The pause menu's Disconnect button: leaves the server and shows the server list.
             mc.disconnectFromWorld(Component.translatable("multiplayer.status.quitting"));
             return obj("ok",true,"tick",tick,"connected",false,"wasConnected",true);
@@ -235,52 +292,55 @@ public class Bridge implements ClientModInitializer {
             ConnectScreen.startConnecting(new JoinMultiplayerScreen(new TitleScreen()),mc,parsed,server,true,null);
             return obj("ok",true,"tick",tick,"connecting",true,"address",address);
         }
+        if (op.equals("key") || op.equals("input") || op.equals("mouse") || op.equals("text")) {
+            JsonObject result = VirtualInput.execute(mc,op,r);
+            result.addProperty("tick",tick);
+            return result;
+        }
         if(op.equals("capture_start"))return FrameCapture.start(r,null);
         if(op.equals("capture_status"))return FrameCapture.status(string(r,"id"));
         if(op.equals("capture_stop"))return FrameCapture.stop(string(r,"id"));
-        if(op.equals("stop")) {turning=false;release(mc);Keys.releaseAll(mc);return obj("ok",true,"tick",tick);}
-        if(op.equals("quit")) {turning=false;release(mc);Keys.releaseAll(mc);mc.stop();return obj("ok",true);}
-        if(op.equals("key"))return Keys.key(mc,r,tick);
-        if(op.equals("type"))return Keys.type(mc,r,tick);
-        if(op.equals("mouse"))return Keys.mouse(mc,r,tick);
-        if(op.equals("close_screen")) {
-            Screen before=mc.gui.screen();
-            if(before==null)return obj("ok",true,"tick",tick,"closed",false,"screen",null);
-            release(mc);
-            Keys.escape(mc);
-            Screen after=mc.gui.screen();
-            if(after==before)throw new IllegalStateException("Esc does not close "+before.getClass().getName()+"; a player has to use one of its controls (force_close_screen discards it without the screen's own close handling)");
-            return obj("ok",true,"tick",tick,"closed",true,"screen",after==null?null:after.getClass().getName());
+        if(op.equals("stop")) {release(mc);return obj("ok",true,"tick",tick);}
+        if(op.equals("quit")) {
+            release(mc);mc.stop();return obj("ok",true);
         }
         if(op.equals("ui_click")) {
             Screen screen=mc.gui.screen();
             if(screen==null || !screen.getClass().getName().equals(string(r,"screen"))) throw new IllegalStateException("Screen changed; inspect status first");
             int i=integer(r,"index",0,screen.children().size()-1);
-            if(!(screen.children().get(i) instanceof AbstractWidget w) || !w.active || !Compat.visible(w))throw new IllegalArgumentException("Not an active widget");
-            MouseButtonEvent ev=new MouseButtonEvent(w.getX()+w.getWidth()/2.0,w.getY()+w.getHeight()/2.0,new MouseButtonInfo(1,0));
-            boolean clicked=w.mouseClicked(ev,false);w.mouseReleased(ev);
-            if(!clicked)throw new IllegalStateException("Widget did not accept click");
+            if(!(screen.children().get(i) instanceof AbstractWidget w) || !w.active || !((local.mcbridge.mixin.WidgetAccess)w).bridgeVisible())throw new IllegalArgumentException("Not an active widget");
+            double x=w.getX()+w.getWidth()/2.0, y=w.getY()+w.getHeight()/2.0;
+            if (screen.getChildAt(x,y).orElse(null)!=w)
+                throw new IllegalStateException("Widget is obscured or out of view; inspect the screen first");
+            VirtualInput.execute(mc,"mouse",obj("action","click","button",1,"x",x,"y",y,"screen",string(r,"screen")));
             return obj("ok",true,"clicked",true);
+        }
+        if(op.equals("close_screen")) {
+            Screen before=mc.gui.screen();
+            if(before!=null) {
+                release(mc);
+                VirtualInput.escape(mc);
+                if(mc.gui.screen()==before)throw new IllegalStateException("Esc did not close this screen; use its controls");
+            }
+            return obj("ok",true,"tick",tick,"closed",before!=null,"screen",mc.gui.screen()==null?null:mc.gui.screen().getClass().getName());
         }
         if(op.equals("reload_resources")) {mc.reloadResourcePacks();return obj("ok",true,"scheduled",true);}
         if(mc.player==null || mc.gameMode==null)throw new IllegalStateException("Client is not in a world");
         var p=mc.player;
         switch(op) {
+            case "chat" -> {
+                String message=string(r,"message");
+                if(message.isBlank()||message.length()>256||message.stripLeading().startsWith("/")||
+                   message.indexOf('§')>=0||message.codePoints().anyMatch(Character::isISOControl))
+                    throw new IllegalArgumentException("Invalid chat message");
+                p.connection.sendChat(message.strip());
+            }
             case "command" -> {
                 String cmd=string(r,"command");
-                if(cmd.startsWith("/"))cmd=cmd.substring(1);
-                // The server disconnects players for disallowed characters (section sign, control characters), so refuse them here.
-                if(cmd.isBlank()||cmd.length()>2048||!cmd.codePoints().allMatch(StringUtil::isAllowedChatCharacter))throw new IllegalArgumentException("Invalid command");
+                if(cmd.isBlank()||cmd.length()>2048||cmd.contains("\n")||cmd.contains("\r"))throw new IllegalArgumentException("Invalid command");
+                long before=cursor;
                 p.connection.sendCommand(cmd);
-            }
-            case "chat" -> {
-                String message=string(r,"message").strip();
-                if(message.isEmpty()||message.length()>256)throw new IllegalArgumentException("Chat message must be 1-256 characters");
-                if(message.startsWith("/"))throw new IllegalArgumentException("Chat message starts with '/'; use mc_client_command for commands");
-                // The server kicks players for disallowed characters (section sign, control characters), so refuse them here.
-                if(!message.codePoints().allMatch(StringUtil::isAllowedChatCharacter))throw new IllegalArgumentException("Chat message contains disallowed characters");
-                p.connection.sendChat(message);
-                return obj("ok",true,"tick",tick,"message",message);
+                return obj("ok",true,"tick",tick,"cursor",before,"session",session);
             }
             case "look" -> {turning=false;p.setYRot((float)number(r,"yaw",-36000,36000));p.setXRot((float)number(r,"pitch",-90,90));}
             case "turn" -> {
@@ -299,36 +359,18 @@ public class Bridge implements ClientModInitializer {
             }
             case "camera" -> {mc.options.setCameraType(CameraType.valueOf(string(r,"mode")));}
             case "hotbar" -> p.getInventory().setSelectedSlot(integer(r,"slot",0,8));
-            case "input" -> {
-                if(mc.gui.screen()!=null)throw new IllegalStateException("Close the current screen before moving");
-                int duration=integer(r,"durationMs",1,10000);
-                Set<String> keys=new HashSet<>();
-                for(JsonElement e:r.getAsJsonArray("keys")) {
-                    String k=e.getAsString();
-                    if(!Set.of("forward","back","left","right","jump","sneak","sprint","use","attack").contains(k))throw new IllegalArgumentException("Unknown input: "+k);
-                    keys.add(k);
-                }
-                boolean sneakChanges=keys.contains("sneak")!=sneak;
+            case "attack" -> ((ActionAccess)mc).bridgeAttack();
+            case "use" -> ((ActionAccess)mc).bridgeUse();
+            case "inventory" -> {
+                if(mc.gui.screen()!=null||mc.gui.overlay()!=null)throw new IllegalStateException("Close the current screen first");
                 release(mc);
-                forward=keys.contains("forward");back=keys.contains("back");left=keys.contains("left");right=keys.contains("right");
-                jump=keys.contains("jump");sneak=keys.contains("sneak");sprint=keys.contains("sprint");use=keys.contains("use");attack=keys.contains("attack");
-                inputUntil=System.nanoTime()+TimeUnit.MILLISECONDS.toNanos(duration);
-                startUse=use;startAttack=attack;
-                // The first click must not overtake the sneak state: vanilla sends it to the server at the end of this tick.
-                startTick=sneakChanges&&(use||attack)?tick+1:tick;
-                return deferred(mc);
+                VirtualInput.action(mc,op);
             }
-            case "attack" -> {requireWorld(mc);Keys.click(mc.options.keyAttack);return deferred(mc);}
-            case "use" -> {requireWorld(mc);Keys.click(mc.options.keyUse);return deferred(mc);}
-            case "drop","drop_stack" -> {
-                requireWorld(mc);
-                if(op.equals("drop_stack"))Keys.holdModifierForTick("ctrl",tick);
-                Keys.click(mc.options.keyDrop);return deferred(mc);
-            }
-            case "swap_hands" -> {requireWorld(mc);Keys.click(mc.options.keySwapOffhand);return deferred(mc);}
-            case "pick" -> {requireWorld(mc);Keys.click(mc.options.keyPickItem);return deferred(mc);}
-            case "inventory" -> {requireWorld(mc);release(mc);Keys.click(mc.options.keyInventory);return deferred(mc);}
             case "force_close_screen" -> {release(mc);p.closeContainer();mc.gui.setScreen(null);}
+            case "drop", "drop_stack", "swap_hands", "pick" -> {
+                if(mc.gui.screen()!=null)throw new IllegalStateException("Close the current screen first");
+                VirtualInput.action(mc,op);
+            }
             case "click_slot" -> {
                 int id=container(mc,r);
                 String mode=string(r,"mode");
@@ -387,86 +429,129 @@ public class Bridge implements ClientModInitializer {
     static JsonObject item(ItemStack item) {
         return obj("item",BuiltInRegistries.ITEM.getKey(item.getItem()).toString(),"count",item.getCount(),"name",item.getHoverName().getString());
     }
+
     private static void widgets(GuiEventListener listener,Integer index,JsonArray out,int depth) {
         if(out.size()>=200)return;
         if(listener instanceof AbstractWidget w) {
-            JsonObject o=obj("index",index,"type",w.getClass().getSimpleName(),"text",w.getMessage().getString(),"active",w.active,"visible",Compat.visible(w),"x",w.getX(),"y",w.getY(),"width",w.getWidth(),"height",w.getHeight());
+            JsonObject o=obj("index",index,"type",w.getClass().getSimpleName(),"text",w.getMessage().getString(),"focused",w.isFocused(),"active",w.active,"visible",((local.mcbridge.mixin.WidgetAccess)w).bridgeVisible(),"x",w.getX(),"y",w.getY(),"width",w.getWidth(),"height",w.getHeight());
             if(w instanceof EditBox box) {o.addProperty("value",box.getValue());o.addProperty("focused",box.isFocused());}
             out.add(o);
         }
         if(depth<6&&listener instanceof ContainerEventHandler c)for(GuiEventListener child:c.children())widgets(child,null,out,depth+1);
     }
 
-    private static JsonObject status(Minecraft mc,JsonObject r) {
+    private static JsonObject status(Minecraft mc, JsonObject request) {
+        boolean includeBindings=request.has("bindings")&&request.get("bindings").getAsBoolean();
+        boolean compact=request.has("compact")&&request.get("compact").getAsBoolean();
+        Set<String> fields=new HashSet<>();
+        if(request.has("fields"))for(var field:request.getAsJsonArray("fields"))fields.add(field.getAsString());
+        boolean all=fields.isEmpty();
         Set<String> include=new HashSet<>();
-        if(r.has("include"))for(JsonElement e:r.getAsJsonArray("include"))include.add(e.getAsString());
+        if(request.has("include"))for(JsonElement e:request.getAsJsonArray("include"))include.add(e.getAsString());
+        boolean tooltips=include.contains("tooltips");
         long flags=SDLVideo.SDL_GetWindowFlags(mc.getWindow().handle());
-        JsonObject s=obj("ok",true,"version",Compat.MINECRAFT,"tick",tick,"frame",frame,"fps",mc.getFps(),"dedicated",true,"focused",(flags&SDLVideo.SDL_WINDOW_INPUT_FOCUS)!=0,"hidden",(flags&SDLVideo.SDL_WINDOW_HIDDEN)!=0,"mouseGrabbed",mc.mouseHandler.isMouseGrabbed(),"connected",mc.player!=null,"loading",mc.gui.overlay()!=null,"inputRemainingMs",Math.max(0,(inputUntil-System.nanoTime())/1000000),"keysRemainingMs",Keys.heldRemainingMs(),"turnRemainingMs",turning?Math.max(1,(turnStart+turnNanos-System.nanoTime())/1000000):0,"timestamp",Instant.now().toString());
+        JsonObject s=obj("ok",true,"version",FabricLoader.getInstance().getModContainer("minecraft").orElseThrow().getMetadata().getVersion().getFriendlyString(),"tick",tick,"frame",frame,"fps",mc.getFps(),"dedicated",true,"focused",(flags&SDLVideo.SDL_WINDOW_INPUT_FOCUS)!=0,"hidden",(flags&SDLVideo.SDL_WINDOW_HIDDEN)!=0,"mouseGrabbed",(flags&SDLVideo.SDL_WINDOW_MOUSE_GRABBED)!=0 || SDLMouse.SDL_GetWindowRelativeMouseMode(mc.getWindow().handle()),"connected",mc.player!=null,"inputRemainingMs",VirtualInput.remainingMs(),"timestamp",Instant.now().toString());
+        var window = mc.getWindow();
+        if(all||fields.contains("input"))s.add("input",VirtualInput.status(mc));
+        if(all||fields.contains("movement"))s.add("movement",Movement.status());
+        if(all||fields.contains("graphics"))s.add("graphics",graphics);
+        if(all||fields.contains("latestEvent"))s.addProperty("latestEvent",events.latest());
+        if (includeBindings) s.add("bindings",VirtualInput.bindings(mc));
+        s.add("gui",obj("width",window.getGuiScaledWidth(),"height",window.getGuiScaledHeight(),
+            "scale",window.getGuiScale(),"mouseX",mc.mouseHandler.getScaledXPos(window),"mouseY",mc.mouseHandler.getScaledYPos(window),
+            "x",mc.mouseHandler.getScaledXPos(window),"y",mc.mouseHandler.getScaledYPos(window),
+            "overlay",mc.gui.overlay()!=null));
+        s.addProperty("idleRemainingSeconds",idle.remainingSeconds(System.nanoTime()));
+        s.addProperty("loading",mc.gui.overlay()!=null);
+        s.addProperty("keysRemainingMs",VirtualInput.remainingMs());
+        s.addProperty("turnRemainingMs",turning?Math.max(1,(turnStart+turnNanos-System.nanoTime())/1000000):0);
+        s.addProperty("pid",ProcessHandle.current().pid());
         Screen screen=mc.gui.screen();
         s.addProperty("screen",screen==null?null:screen.getClass().getName());
         JsonArray widgets=new JsonArray();
-        if(screen!=null) {
+        if(screen!=null && (all||fields.contains("widgets")||fields.contains("screenTitle")||fields.contains("editBox"))) {
+            if (screen.getFocused() instanceof EditBox box)
+                s.add("editBox",obj("text",box.getValue(),"cursor",box.getCursorPosition(),"selection",box.getHighlighted()));
             s.addProperty("screenTitle",screen.getTitle().getString());
-            // Top-level widgets carry the index mc_ui_click takes; nested ones (index null) are reached with mc_mouse at their coordinates.
             for(int i=0;i<screen.children().size();i++)widgets(screen.children().get(i),i,widgets,0);
-            var window=mc.getWindow();
-            s.add("gui",obj("width",window.getGuiScaledWidth(),"height",window.getGuiScaledHeight(),"scale",window.getGuiScale(),"mouseX",mc.mouseHandler.getScaledXPos(window),"mouseY",mc.mouseHandler.getScaledYPos(window)));
         }
         s.add("widgets",widgets);
         if(mc.player!=null) {
             var p=mc.player;
             s.add("player",obj("name",p.getName().getString(),"x",p.getX(),"y",p.getY(),"z",p.getZ(),"yaw",p.getYRot(),"pitch",p.getXRot(),"health",p.getHealth(),"onGround",p.onGround(),"usingItem",p.isUsingItem(),"sprinting",p.isSprinting(),"sneaking",p.isShiftKeyDown(),"hotbar",p.getInventory().getSelectedSlot(),"camera",mc.options.getCameraType().name()));
-            Observe.player(mc,s.getAsJsonObject("player"));
-            s.add("target",Observe.target(mc));
-            s.add("hud",Observe.hud(mc));
-            if(include.contains("scoreboard"))s.add("scoreboard",Observe.scoreboard(mc));
-            if(include.contains("tablist"))s.add("tabList",Observe.tabList(mc));
-            if(include.contains("entities"))s.add("entities",Observe.entities(mc));
+            if(all||fields.contains("player"))Observe.player(mc,s.getAsJsonObject("player"));
+            if(all||fields.contains("hud"))s.add("hud",Observe.hud(mc));
+            if((fields.contains("scoreboard")||include.contains("scoreboard"))&&mc.level!=null)s.add("scoreboard",Observe.scoreboard(mc));
+            if((fields.contains("tabList")||include.contains("tablist")))s.add("tabList",Observe.tabList(mc));
+            if((fields.contains("entities")||include.contains("entities"))&&mc.level!=null)s.add("entities",Observe.entities(mc));
+            if(fields.contains("tooltip"))s.add("tooltip",Observe.tooltip(mc,p.getMainHandItem()));
+            s.getAsJsonObject("player").addProperty("destroying",mc.gameMode!=null && mc.gameMode.isDestroying());
+            var velocity=p.getDeltaMovement();
+            var player=s.getAsJsonObject("player");
+            player.addProperty("vx",velocity.x);player.addProperty("vy",velocity.y);player.addProperty("vz",velocity.z);
+            player.addProperty("horizontalCollision",p.horizontalCollision);
+            player.addProperty("verticalCollision",p.verticalCollision);
+            player.addProperty("inWater",p.isInWater());
+            player.addProperty("climbing",p.onClimbable());
+            player.addProperty("food",p.getFoodData().getFoodLevel());
             s.addProperty("containerId",p.containerMenu.containerId);
-            s.add("carried",item(p.containerMenu.getCarried()));
-            boolean tooltips=include.contains("tooltips");
-            if(tooltips&&!p.containerMenu.getCarried().isEmpty())s.getAsJsonObject("carried").add("tooltip",Observe.tooltip(mc,p.containerMenu.getCarried()));
-            JsonArray slots=new JsonArray();
-            for(int i=0;i<p.containerMenu.slots.size();i++) {
-                var item=p.containerMenu.slots.get(i).getItem();
-                JsonObject o=item(item);o.addProperty("slot",i);
-                // Centre of the slot in GUI coordinates, for mc_mouse (hover tooltips, clicks with modifiers).
-                if(screen instanceof AbstractContainerScreen<?> container) {
-                    var slot=p.containerMenu.slots.get(i);
-                    o.addProperty("x",((local.mcbridge.mixin.ContainerScreenAccess)container).bridgeLeft()+slot.x+8);
-                    o.addProperty("y",((local.mcbridge.mixin.ContainerScreenAccess)container).bridgeTop()+slot.y+8);
-                }
-                if(tooltips&&!item.isEmpty())o.add("tooltip",Observe.tooltip(mc,item));
-                slots.add(o);
+            // 读取渲染器当前选择的目标，避免移动或方块更新后立即误点。
+            var target = obj("type",mc.hitResult==null ? "MISS" : mc.hitResult.getType().name());
+            if (mc.hitResult instanceof BlockHitResult block && block.getType()==HitResult.Type.BLOCK && mc.level!=null) {
+                var pos=block.getBlockPos();
+                target.addProperty("x",pos.getX());
+                target.addProperty("y",pos.getY());
+                target.addProperty("z",pos.getZ());
+                target.addProperty("face",block.getDirection().name());
+                target.addProperty("block",BuiltInRegistries.BLOCK.getKey(mc.level.getBlockState(pos).getBlock()).toString());
+            } else if (mc.hitResult instanceof EntityHitResult entity) {
+                target.addProperty("name",entity.getEntity().getName().getString());
+                target.addProperty("id",entity.getEntity().getId());
+                target.addProperty("entity",BuiltInRegistries.ENTITY_TYPE.getKey(entity.getEntity().getType()).toString());
             }
-            s.add("slots",slots);
+            target.addProperty("kind",target.get("type").getAsString().toLowerCase(Locale.ROOT));
+            s.add("target",target);
+            if(all||fields.contains("slots")) {
+                JsonArray slots=new JsonArray();
+                for(int i=0;i<p.containerMenu.slots.size();i++) {
+                    var item=p.containerMenu.slots.get(i).getItem();
+                    if(compact&&item.isEmpty())slots.add(new JsonObject());
+                    else slots.add(obj("slot",i,"item",BuiltInRegistries.ITEM.getKey(item.getItem()).toString(),"count",item.getCount(),"name",item.getHoverName().getString()));
+                    if(tooltips&&!item.isEmpty())slots.get(i).getAsJsonObject().add("tooltip",Observe.tooltip(mc,item));
+                }
+                if (screen instanceof AbstractContainerScreen<?> container && container.getMenu()==p.containerMenu)
+                    InputCompat.positions(container,slots);
+                if(compact)for(int i=slots.size()-1;i>=0;i--)if(!slots.get(i).getAsJsonObject().has("slot"))slots.remove(i);
+                s.add("slots",slots);
+            }
+            var carried = p.containerMenu.getCarried();
+            s.add("carried",item(carried));
+            if(tooltips&&!carried.isEmpty())s.getAsJsonObject("carried").add("tooltip",Observe.tooltip(mc,carried));
         }
-        s.addProperty("latestEvent",Observe.latest());
-        s.add("resourcePacks",JSON.toJsonTree(mc.getResourcePackRepository().getSelectedIds()));
-        s.add("capture",FrameCapture.activeStatus());
+        if(all||fields.contains("resourcePacks"))s.add("resourcePacks",JSON.toJsonTree(mc.getResourcePackRepository().getSelectedIds()));
+        if(all||fields.contains("capture"))s.add("capture",FrameCapture.activeStatus());
         s.add("render",obj("width",mc.gameRenderer.mainRenderTarget().width,"height",mc.gameRenderer.mainRenderTarget().height,"fpsLimit",mc.options.framerateLimit().get()));
+        if(!all)s.keySet().removeIf(k->!k.equals("ok")&&!fields.contains(k));
         return s;
     }
 
     private static void release(Minecraft mc) {
-        forward=back=left=right=jump=sneak=sprint=use=attack=startUse=startAttack=false;
-        inputUntil=0;
-        mc.options.keyUse.setDown(false);
-        mc.options.keyAttack.setDown(false);
+        turning=false;
+        Movement.cancel(mc,"CANCELLED","Movement stopped");
+        releaseKeys(mc);
+    }
+
+    static void releaseKeys(Minecraft mc) {
+        VirtualInput.stop(mc);
+        KeyMapping.releaseAll();
+        KeyMapping.resetToggleKeys();
         if(mc.player!=null && mc.gameMode!=null) {
             if(mc.player.isUsingItem())mc.gameMode.releaseUsingItem(mc.player);
             mc.gameMode.stopDestroyBlock();
             mc.player.setSprinting(false);
         }
     }
-    private static class RemoteInput extends ClientInput {
-        @Override public void tick() {
-            keyPresses=new Input(forward,back,left,right,jump,sneak,sprint);
-            float x=(left?1:0)-(right?1:0), z=(forward?1:0)-(back?1:0);
-            moveVector=new Vec2(x,z).normalized();
-        }
-    }
-    private static String string(JsonObject r,String key) {return r.get(key).getAsString();}
+    static String string(JsonObject r,String key) {return r.get(key).getAsString();}
     static double number(JsonObject r,String key,double min,double max) {
         double v=r.get(key).getAsDouble();
         if(!Double.isFinite(v)||v<min||v>max)throw new IllegalArgumentException("Out of range: "+key);
@@ -475,8 +560,6 @@ public class Bridge implements ClientModInitializer {
     static int integer(JsonObject r,String key,int min,int max) {
         double v=number(r,key,min,max);if(v!=Math.rint(v))throw new IllegalArgumentException("Integer required: "+key);return (int)v;
     }
-    static String json(Object value) {return JSON.toJson(value);}
-    static JsonElement tree(Object value) {return JSON.toJsonTree(value);}
     static JsonObject obj(Object...pairs) {
         JsonObject o=new JsonObject();for(int i=0;i<pairs.length;i+=2)o.add(pairs[i].toString(),JSON.toJsonTree(pairs[i+1]));return o;
     }

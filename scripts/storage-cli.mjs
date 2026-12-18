@@ -1,109 +1,79 @@
-// Local administration is deliberately separate from game-facing MCP calls.
 import fs from 'node:fs';
 import path from 'node:path';
-import {pathToFileURL} from 'node:url';
-import {register,storageStatus} from './storage.mjs';
-import {canonical,key,label,readPolicy,rootRow,store,uuid} from './storage/db.mjs';
-import {playerName,readJson,regular} from './storage/files.mjs';
+import {labHome,labInstance,projectKey} from './testlab.mjs';
+import {readJson} from './local-path.mjs';
+import {layout,assertDir,stat,regular,defaults} from './storage/db.mjs';
+import {refresh,overall} from './storage/catalog.mjs';
+import {planCleanup,executeCleanup} from './storage/cleanup.mjs';
+import {reconcile} from './storage/ledger.mjs';
 
-function baseOf(client) {
-  const parent=path.dirname(client);
-  return path.basename(path.dirname(parent))==='players'&&playerName.test(path.basename(parent))?
-    path.dirname(path.dirname(parent)):parent;
-}
-function isClient(dir) {
-  try{
-    regular(path.join(dir,'bridge-token.txt'));
-    regular(path.join(dir,'mods','minecraft-dev-bridge.jar'));
-    const info=readJson(path.join(dir,'launch-state.json'),65536);
-    return Number.isInteger(info.pid)&&!!info.gameDir;
-  } catch{return false;}
-}
-export function discover(parent) {
-  const dir=canonical(parent);
-  if(dir===path.parse(dir).root)throw Error('Choose a project folder, not an entire volume');
-  const found=new Map(),missing=[];
-  function visit(folder) {
-    if(path.basename(folder)==='client'&&isClient(folder)){
-      const base=baseOf(folder);
-      if(key(base).startsWith(key(dir)+path.sep)||key(base)===key(dir))found.set(key(base),base);
-      return;
-    }
-    let entries;
-    try{entries=fs.readdirSync(folder,{withFileTypes:true});}catch{missing.push(folder);return;}
-    for(const d of entries) {
-      if(!d.isDirectory()||d.isSymbolicLink()||['.git','node_modules','.gradle'].includes(d.name))continue;
-      visit(path.join(folder,d.name));
-    }
+function main(argv){
+  const [action,...args]=argv;
+  if(!['init','sync','summary','prune'].includes(action))throw Error('Expected init, sync, summary or prune');
+  let project=null,days=0,apply=false,detail=false;
+  for(let i=0;i<args.length;i++){
+    if(args[i]==='--project'&&args[i+1])project=projectKey(path.resolve(args[++i]));
+    else if(args[i]==='--apply'&&action==='prune')apply=true;
+    else if(args[i]==='--days'&&args[i+1])days=Number(args[++i]);
+    else if(args[i]==='--detail')detail=true;
+    else throw Error('Unknown storage option: '+args[i]);
   }
-  visit(dir);
-  return {directories:[...found.values()],unreadable:missing};
-}
-
-export function snapshot(){
-  const {nodeId,asOf,projects,services,errors}=storageStatus();
-  return {version:1,nodeId,asOf,policyVersion:readPolicy().version,partial:errors.length>0,projects,services};
-}
-const fields=['managedBytes','reservedBytes','protectedBytes','temporaryBytes','expiredBytes','items'];
-export function merge(snapshots,now=Date.now()) {
-  const latest=new Map();
-  for(const s of snapshots) {
-    if(s?.version!==1||!uuid.test(s.nodeId)||!Number.isSafeInteger(s.asOf)||!Array.isArray(s.services))throw Error('Invalid storage snapshot');
-    if(!latest.has(s.nodeId)||latest.get(s.nodeId).asOf<s.asOf)latest.set(s.nodeId,s);
+  if(!Number.isFinite(days)||days<0)throw Error('Invalid retention days');
+  const home=labHome();if(!home)throw Error('Shared lab not configured');
+  assertDir(home);assertDir(path.join(home,'instances'));assertDir(path.join(home,'evidence'));
+  if(!regular(path.join(home,'lab.json'))||readJson(path.join(home,'lab.json')).schema!==1)throw Error('Invalid lab');
+  const storage=path.join(home,'storage');
+  if(action==='init'){
+    assertDir(storage,true);
+    const file=path.join(storage,'policy.json');
+    if(!stat(file))fs.writeFileSync(file,JSON.stringify({...defaults,cleanupMode:'auto'},null,2)+'\n',{flag:'wx'});
   }
-  const projects=new Map(),services=new Map(),nodes=[];
-  for(const s of latest.values()) {
-    const stale=s.asOf>now+60000||now-s.asOf>86400000;
-    nodes.push({nodeId:s.nodeId,asOf:s.asOf,stale,partial:!!s.partial});
-    if(stale||s.partial)continue;
-    for(const row of s.services) {
-      const serviceId=label(row.serviceId);
-      const total=services.get(serviceId)??{serviceId};
-      const projectId=label(row.projectId??'unassigned');
-      const project=projects.get(projectId)??{projectId};
-      for(const k of fields){
-        if(!Number.isSafeInteger(row[k])||row[k]<0)throw Error('Invalid summary value');
-        total[k]=(total[k]??0)+row[k];
-        project[k]=(project[k]??0)+row[k];
+  const result={action,services:0,skipped:0,files:0,rehashed:0,expired:0,removed:0,bytes:0};
+  const rows=[];
+  let first;
+  for(const d of fs.readdirSync(path.join(home,'instances'),{withFileTypes:true})){
+    if(!d.isDirectory())continue;
+    const base=path.join(home,'instances',d.name),owner=path.join(base,'instance.json');
+    try{
+      if(!stat(owner)){result.skipped++;continue;}
+      regular(owner);
+      const r=readJson(owner);
+      if(project&&projectKey(r.project)!==project)continue;
+      const inst=labInstance(r.project);
+      if(inst.dir!==base||!inst.record)throw Error('Unverified ownership');
+      const binding=path.join(inst.bridge,'config.json');
+      if(!stat(inst.bridge)||!stat(binding)){result.skipped++;continue;}
+      assertDir(inst.bridge);regular(binding);
+      const c=readJson(binding);
+      if(c.runtimeDir!==inst.bridge||c.captureDir!==inst.evidence||c.serverDir!==inst.server||projectKey(c.projectRoot)!==projectKey(r.project))
+        throw Error('Binding mismatch');
+      const ctx=layout(c);
+      if(!ctx.shared)throw Error('Unexpected storage root');
+      if(action==='sync'||action==='init'){
+        const scan=refresh(ctx);result.files+=scan.files;result.rehashed+=scan.rehashed;
+        if(scan.skipped)result.skippedFiles=(result.skippedFiles||0)+scan.skipped;
+        if(detail)rows.push({name:d.name,project:ctx.project,service:ctx.service,...scan});
+      }else if(action==='prune'){
+        if(!fs.existsSync(r.project)) {result.skipped++;continue;}
+        const plan=planCleanup(c,{limit:200,minAgeMs:days*86400000,previewOnly:!apply});
+        result.expired+=plan.entries.length;
+        if(apply&&plan.planId){
+          const done=executeCleanup(c,plan.planId);
+          result.removed+=done.deleted;result.bytes+=done.deletedBytes;
+        }else result.bytes+=plan.estimatedBytes;
+      }else {
+        reconcile(ctx);
+        if(detail)rows.push({name:d.name,project:ctx.project,service:ctx.service});
       }
-      services.set(serviceId,total);
-      projects.set(projectId,project);
+      first??=ctx;result.services++;
+    }catch(e){
+      (result.errors??=[]).push({name:d.name,reason:e.bridgeCode??e.code??e.message.slice(0,160)});
     }
   }
-  return {nodes,projects:[...projects.values()],services:[...services.values()]};
+  if(first)result.totals=overall(first,!!project);
+  else if(project&&!result.errors)throw Error('Project has no registered bridge binding');
+  if(detail)result.rows=rows;
+  if(result.errors?.length)process.exitCode=1;
+  console.log(JSON.stringify(result));
 }
-export function admin([action,...args]){
-  if(action==='discover'&&args.length===1)return discover(args[0]);
-  if(action==='observe'&&args.length===1){
-    const runtimeDir=canonical(args[0]);
-    if(!discover(runtimeDir).directories.some(dir=>key(dir)===key(runtimeDir)))throw Error('Expected a discovered Bridge runtime');
-    const root=store(db=>rootRow(db,{runtimeDir},{type:'observed',dir:runtimeDir}));
-    return {rootId:root.id,projectId:root.project,serviceId:root.service,mode:'inventory only'};
-  }
-  if(action==='register'&&args.length===1){
-    const c=readJson(args[0]);
-    if(!path.isAbsolute(c.runtimeDir)||!path.isAbsolute(c.serverDir))throw Error('Expected absolute runtimeDir and serverDir');
-    const root=register({...c,configDir:path.dirname(path.resolve(args[0]))});
-    return {rootId:root.id,projectId:root.project,serviceId:root.service};
-  }
-  if(action==='assign-project'&&args.length>=2){
-    const [projectId,...serviceIds]=args.map(label);
-    return store(db=>{
-      const assign=db.prepare('UPDATE roots SET project=? WHERE service=?');
-      let directories=0;
-      for(const id of new Set(serviceIds)){
-        const {changes}=assign.run(projectId,id);
-        if(!changes)throw Error('Unknown service '+id);
-        directories+=changes;
-      }
-      return {projectId,serviceIds,directories};
-    });
-  }
-  if(action==='summary'&&!args.length)return snapshot();
-  if(action==='merge'&&args.length)return merge(args.map(file=>readJson(file,16*1024*1024)));
-  throw Error('Usage: node scripts/storage-cli.mjs discover <parent> | observe <runtime> | register <config.json> | assign-project <projectId> <serviceId> ... | summary | merge <snapshot.json> ...');
-}
-if(process.argv[1]&&import.meta.url===pathToFileURL(process.argv[1]).href){
-  try{console.log(JSON.stringify(admin(process.argv.slice(2)),null,2));}
-  catch(e){console.error(e.message);process.exitCode=1;}
-}
+try{main(process.argv.slice(2));}catch(e){console.error(e.message);process.exitCode=1;}

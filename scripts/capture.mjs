@@ -1,6 +1,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { rpc } from './client.mjs';
+import {layout,regular,stat,assertDir} from './storage/db.mjs';
+import {settle} from './storage/ledger.mjs';
 
 export function captureOptions(args={},single=false) {
   const width=args.width??1920,height=args.height??1080,fps=args.fps??10,durationMs=args.durationMs??2000;
@@ -8,14 +10,18 @@ export function captureOptions(args={},single=false) {
   if(!Number.isInteger(fps)||fps<1||fps>30||!Number.isInteger(durationMs)||durationMs<100||durationMs>10000)throw Error('fps must be 1..30 and durationMs 100..10000');
   const count=single?1:Math.ceil(fps*durationMs/1000);
   if(count>120||count*width*height>250000000)throw Error('Capture exceeds 120 frames or 250 million total pixels; lower fps, duration or resolution');
-  return single?{width,height}:{width,height,fps,durationMs};
+  if(args.label!==undefined&&(typeof args.label!=='string'||!/^[A-Za-z0-9_-]{1,40}$/.test(args.label)))throw Error('label must be 1..40 of A-Z a-z 0-9 _ -');
+  const named=args.label?{label:args.label}:{};
+  return single?{width,height,...named}:{width,height,fps,durationMs,...named};
 }
+// 20261108-153012-shot-xm157-lens-3fdd95df (new) or a bare UUID (captures saved before 2026-11-08).
+export const CAPTURE_ID=/^(\d{8}-\d{6}-(shot|clip)(-[A-Za-z0-9_-]{1,40})?-[0-9a-f]{8}|[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12})$/;
 export function captureDirectory(c,id) {
-  if(typeof id!=='string'||!/^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(id))throw Error('Invalid capture id');
-  return path.join(c.runtimeDir,'client','screenshots','captures',id);
+  if(typeof id!=='string'||!CAPTURE_ID.test(id))throw Error('Invalid capture id');
+  return path.join(c.captureDir ?? path.join(c.runtimeDir,'client','screenshots'),'captures',id);
 }
 export function imageBlock(c,file) {
-  const base=fs.realpathSync(path.join(c.runtimeDir,'client','screenshots')), resolved=fs.realpathSync(file), relative=path.relative(base,resolved);
+  const base=fs.realpathSync(c.captureDir ?? path.join(c.runtimeDir,'client','screenshots')), resolved=fs.realpathSync(file), relative=path.relative(base,resolved);
   if(relative.startsWith('..')||path.isAbsolute(relative)||path.extname(resolved)!=='.png')throw Error('Image path outside managed screenshots');
   if(fs.statSync(resolved).size>48*1024*1024)throw Error('PNG exceeds 48 MiB');
   const png=fs.readFileSync(resolved);
@@ -24,13 +30,17 @@ export function imageBlock(c,file) {
 }
 export async function captureStatus(c,id) {
   const dir=captureDirectory(c,id),file=path.join(dir,'manifest.json');
-  let report=fs.existsSync(file)?JSON.parse(fs.readFileSync(file,'utf8')):null;
+  if(stat(dir))assertDir(dir);
+  let report=stat(file)&&regular(file)?JSON.parse(fs.readFileSync(file,'utf8')):null;
   if(!report?.terminal)report=await rpc(c,'capture_status',{id});
   if(report.id!==id)throw Error('Capture manifest id mismatch');
   if(report.terminal){
     const viewer=path.join(dir,'index.html');
-    if(!fs.existsSync(viewer))try{fs.writeFileSync(viewer,gallery(report),{flag:'wx'});}catch(e){if(e.code!=='EEXIST')throw e;}
-    return {...report,viewerPath:viewer};
+    let created=false;
+    if(!stat(viewer))try{fs.writeFileSync(viewer,gallery(report),{flag:'wx'});created=true;}catch(e){if(e.code!=='EEXIST')throw e;}
+    regular(viewer);
+    const storage=settle(layout(c),id,{refresh:created});
+    return {...report,viewerPath:viewer,storage};
   }
   return report;
 }

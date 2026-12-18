@@ -1,4 +1,6 @@
-# 本机验证记录
+# 历史验证记录
+
+> 下文记录了[原提交及其历史版本](https://github.com/HappyWithMin/Minecraft-Dev-Bridge/tree/94374172ecd5311142920e5d0a0d237ea5bcdd8b)的测试结果。文中的多玩家接口、存储策略和[实机套件](https://github.com/HappyWithMin/Minecraft-Dev-Bridge/tree/94374172ecd5311142920e5d0a0d237ea5bcdd8b/tests/live)以当时源码为准，不代表当前检出的代码已通过这些测试。
 
 ## 0.8.0 存储管理（2026-12-15）
 
