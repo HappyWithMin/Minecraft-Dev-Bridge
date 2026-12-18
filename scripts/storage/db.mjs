@@ -42,7 +42,7 @@ export function label(value) {
 
 export const defaults={
  version:1,cleanupMode:'preview',
- limits:{accountMiB:102400,volumeMiB:81920,projectMiB:30720,sharedMiB:20480,packMiB:512,minFreeMiB:1024,warnFreeMiB:5120,warnAtPercent:80},
+ limits:{accountMiB:102400,volumeMiB:81920,projectMiB:30720,sharedMiB:30720,packMiB:512,minFreeMiB:1024,warnFreeMiB:5120,warnAtPercent:80},
  retention:{default:'keep',temporaryHours:24,clipHours:12,releaseGraceMinutes:15,planMinutes:10},
  projects:{},projectRoots:{},rules:[],
  automaticCleanup:{scope:'sameService',allowedClasses:['temporary'],trustedProviders:[]}

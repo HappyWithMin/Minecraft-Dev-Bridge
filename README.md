@@ -58,7 +58,7 @@
 
 证据命名：截图 `captures/<yyyyMMdd-HHmmss>-shot-<label>-<短id>/frame-0000.png`，连续帧 `captures/<时间>-clip-<label>-<短id>/`，
 场景报告 `reports/<时间>-scenario-<name>-<短id>.json`。`mc_screenshot`、`mc_capture_start` 可传 `label`（字母数字 `-_`，≤40）。
-独立模式和共享实验室共用用户级账本，原有文件位置保持不变。默认全局 100 GiB、每盘 80 GiB、每项目 30 GiB。通过校验的共享运行文件单独限 20 GiB，同时占用全局和磁盘配额。用 `node scripts/storage-cli.mjs summary` 查看合计。启动时默认保留下载缓存，清理选项见[存储管理](docs/存续管理.md)。
+独立模式和共享实验室共用用户级账本，原有文件位置保持不变。默认全局 100 GiB、每盘 80 GiB、每项目 30 GiB。通过校验的共享运行文件单独限 30 GiB，同时占用全局和磁盘配额。用 `node scripts/storage-cli.mjs summary` 查看合计。启动时默认保留下载缓存，清理选项见[存储管理](docs/存续管理.md)。
 
 共享实例就绪后，在仓库根目录绑定并检查项目。省略 `--version` 时自动选择匹配的 Fabric 启动配置。
 

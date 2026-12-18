@@ -137,7 +137,7 @@ test('independent runtimes, shared lab and players charge the same mapped projec
   assert.equal(ctx.project,'p1');
   assert.equal(layout(c).home,ctx.home);
   assert.equal(layout({runtimeDir:path.join(home,'unknown')}).project,'unassigned');
-  assert.deepEqual([defaults.limits.accountMiB,defaults.limits.volumeMiB,defaults.limits.projectMiB,defaults.limits.sharedMiB],[102400,81920,30720,20480]);
+  assert.deepEqual([defaults.limits.accountMiB,defaults.limits.volumeMiB,defaults.limits.projectMiB,defaults.limits.sharedMiB],[102400,81920,30720,30720]);
   reserve(ctx,'reports','a','report',MiB);
   reserve(layout(second),'reports','b','report',MiB);
   assert.equal(storageStatus(c).remaining.project,0);
@@ -161,6 +161,7 @@ test('shared allowance is separate, verified, idempotent and subject to disk and
   policy({limits:{projectMiB:0,minFreeMiB:0}});
   assert.ok(admitShared(home,jar).added);
   assert.equal(admitShared(home,jar).added,false);
+  assert.equal(storageStatus(c).sharedLimitBytes,30*1024**3);
   assert.equal(storageStatus(c).projectUsedBytes,0);
   assert.equal(storageStatus(c).volumeUsedBytes,5);
   const client='clients/versions/26.4/26.4.jar';
